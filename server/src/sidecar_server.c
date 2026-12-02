@@ -239,13 +239,13 @@ static void write_u32le(uint8_t *p, uint32_t v) {
   p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-typedef struct {
+struct str_buf {
   char *buf;
   size_t len;
   size_t cap;
-} StrBuf;
+};
 
-static void sb_append_n(StrBuf *sb, const char *s, size_t n) {
+static void sb_append_n(struct str_buf *sb, const char *s, size_t n) {
   if (sb->len + 1 >= sb->cap) return;
   size_t avail = sb->cap - 1 - sb->len;
   if (n > avail) n = avail;
@@ -254,11 +254,11 @@ static void sb_append_n(StrBuf *sb, const char *s, size_t n) {
   sb->buf[sb->len] = '\0';
 }
 
-static void sb_append(StrBuf *sb, const char *s) {
+static void sb_append(struct str_buf *sb, const char *s) {
   sb_append_n(sb, s, sc_strlen(s));
 }
 
-static void sb_append_u64(StrBuf *sb, uint64_t v) {
+static void sb_append_u64(struct str_buf *sb, uint64_t v) {
   char tmp[24];
   size_t n = 0;
   do {
@@ -271,7 +271,7 @@ static void sb_append_u64(StrBuf *sb, uint64_t v) {
   }
 }
 
-static void sb_append_i32(StrBuf *sb, int32_t v) {
+static void sb_append_i32(struct str_buf *sb, int32_t v) {
   if (v < 0) {
     sb_append_n(sb, "-", 1);
     uint64_t mag = (uint64_t)(-(int64_t)v);
@@ -287,26 +287,26 @@ static void sb_append_i32(StrBuf *sb, int32_t v) {
 
 #if defined(_WIN32)
 
-typedef SRWLOCK Mutex;
-typedef CONDITION_VARIABLE Cond;
-typedef SOCKET SocketFd;
-typedef HMODULE LibHandle;
+typedef SRWLOCK sc_mutex_t;
+typedef CONDITION_VARIABLE sc_cond_t;
+typedef SOCKET socket_handle_t;
+typedef HMODULE lib_handle_t;
 #define INVALID_SOCK INVALID_SOCKET
 
-static void mutex_init(Mutex *m) { InitializeSRWLock(m); }
-static void mutex_lock(Mutex *m) { AcquireSRWLockExclusive(m); }
-static void mutex_unlock(Mutex *m) { ReleaseSRWLockExclusive(m); }
-static void cond_init(Cond *c) { InitializeConditionVariable(c); }
-static void cond_wait(Cond *c, Mutex *m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
-static void cond_broadcast(Cond *c) { WakeAllConditionVariable(c); }
+static void mutex_init(sc_mutex_t *m) { InitializeSRWLock(m); }
+static void mutex_lock(sc_mutex_t *m) { AcquireSRWLockExclusive(m); }
+static void mutex_unlock(sc_mutex_t *m) { ReleaseSRWLockExclusive(m); }
+static void cond_init(sc_cond_t *c) { InitializeConditionVariable(c); }
+static void cond_wait(sc_cond_t *c, sc_mutex_t *m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
+static void cond_broadcast(sc_cond_t *c) { WakeAllConditionVariable(c); }
 
-typedef struct {
+struct win_thread_start {
   void (*fn)(void *);
   void *arg;
-} WinThreadStart;
+};
 
 static DWORD WINAPI win_thread_trampoline(LPVOID param) {
-  WinThreadStart *st = (WinThreadStart *)param;
+  struct win_thread_start *st = (struct win_thread_start *)param;
   void (*fn)(void *) = st->fn;
   void *arg = st->arg;
   sc_free(st);
@@ -315,7 +315,7 @@ static DWORD WINAPI win_thread_trampoline(LPVOID param) {
 }
 
 static bool spawn_detached_thread(void (*fn)(void *), void *arg) {
-  WinThreadStart *st = (WinThreadStart *)sc_malloc(sizeof(WinThreadStart));
+  struct win_thread_start *st = (struct win_thread_start *)sc_malloc(sizeof(struct win_thread_start));
   if (!st) return false;
   st->fn = fn;
   st->arg = arg;
@@ -328,7 +328,7 @@ static bool spawn_detached_thread(void (*fn)(void *), void *arg) {
   return true;
 }
 
-static int sock_read_all(SocketFd s, uint8_t *buf, size_t n) {
+static int sock_read_all(socket_handle_t s, uint8_t *buf, size_t n) {
   while (n > 0) {
     int chunk = n > 0x40000000u ? 0x40000000 : (int)n;
     int r = recv(s, (char *)buf, chunk, 0);
@@ -339,7 +339,7 @@ static int sock_read_all(SocketFd s, uint8_t *buf, size_t n) {
   return 0;
 }
 
-static int sock_write_all(SocketFd s, const uint8_t *buf, size_t n) {
+static int sock_write_all(socket_handle_t s, const uint8_t *buf, size_t n) {
   while (n > 0) {
     int chunk = n > 0x40000000u ? 0x40000000 : (int)n;
     int w = send(s, (const char *)buf, chunk, 0);
@@ -350,10 +350,10 @@ static int sock_write_all(SocketFd s, const uint8_t *buf, size_t n) {
   return 0;
 }
 
-static void sock_close(SocketFd s) { closesocket(s); }
+static void sock_close(socket_handle_t s) { closesocket(s); }
 
-static SocketFd connect_loopback(uint16_t port) {
-  SocketFd s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+static socket_handle_t connect_loopback(uint16_t port) {
+  socket_handle_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return INVALID_SOCKET;
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -369,8 +369,8 @@ static SocketFd connect_loopback(uint16_t port) {
   return s;
 }
 
-static bool lib_open(const char *path, size_t path_len, LibHandle *out_h, char *err_buf, size_t err_cap) {
-  StrBuf sb = { err_buf, 0, err_cap };
+static bool lib_open(const char *path, size_t path_len, lib_handle_t *out_h, char *err_buf, size_t err_cap) {
+  struct str_buf sb = { err_buf, 0, err_cap };
   err_buf[0] = '\0';
   if (path_len > 0x7FFFFFFEu) {
     sb_append(&sb, "library path too long");
@@ -404,34 +404,34 @@ static bool lib_open(const char *path, size_t path_len, LibHandle *out_h, char *
   return true;
 }
 
-static void *lib_sym(LibHandle h, const char *name) {
+static void *lib_sym(lib_handle_t h, const char *name) {
   return (void *)(uintptr_t)GetProcAddress(h, name);
 }
 
-static void lib_close(LibHandle h) { FreeLibrary(h); }
+static void lib_close(lib_handle_t h) { FreeLibrary(h); }
 
 #else /* POSIX */
 
-typedef pthread_mutex_t Mutex;
-typedef pthread_cond_t Cond;
-typedef int SocketFd;
-typedef void *LibHandle;
+typedef pthread_mutex_t sc_mutex_t;
+typedef pthread_cond_t sc_cond_t;
+typedef int socket_handle_t;
+typedef void *lib_handle_t;
 #define INVALID_SOCK (-1)
 
-static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
-static void mutex_lock(Mutex *m) { pthread_mutex_lock(m); }
-static void mutex_unlock(Mutex *m) { pthread_mutex_unlock(m); }
-static void cond_init(Cond *c) { pthread_cond_init(c, NULL); }
-static void cond_wait(Cond *c, Mutex *m) { pthread_cond_wait(c, m); }
-static void cond_broadcast(Cond *c) { pthread_cond_broadcast(c); }
+static void mutex_init(sc_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static void mutex_lock(sc_mutex_t *m) { pthread_mutex_lock(m); }
+static void mutex_unlock(sc_mutex_t *m) { pthread_mutex_unlock(m); }
+static void cond_init(sc_cond_t *c) { pthread_cond_init(c, NULL); }
+static void cond_wait(sc_cond_t *c, sc_mutex_t *m) { pthread_cond_wait(c, m); }
+static void cond_broadcast(sc_cond_t *c) { pthread_cond_broadcast(c); }
 
-typedef struct {
+struct posix_thread_start {
   void (*fn)(void *);
   void *arg;
-} PosixThreadStart;
+};
 
 static void *posix_thread_trampoline(void *param) {
-  PosixThreadStart *st = (PosixThreadStart *)param;
+  struct posix_thread_start *st = (struct posix_thread_start *)param;
   void (*fn)(void *) = st->fn;
   void *arg = st->arg;
   sc_free(st);
@@ -440,7 +440,7 @@ static void *posix_thread_trampoline(void *param) {
 }
 
 static bool spawn_detached_thread(void (*fn)(void *), void *arg) {
-  PosixThreadStart *st = (PosixThreadStart *)sc_malloc(sizeof(PosixThreadStart));
+  struct posix_thread_start *st = (struct posix_thread_start *)sc_malloc(sizeof(struct posix_thread_start));
   if (!st) return false;
   st->fn = fn;
   st->arg = arg;
@@ -457,7 +457,7 @@ static bool spawn_detached_thread(void (*fn)(void *), void *arg) {
   return true;
 }
 
-static int sock_read_all(SocketFd s, uint8_t *buf, size_t n) {
+static int sock_read_all(socket_handle_t s, uint8_t *buf, size_t n) {
   while (n > 0) {
     ssize_t r = read(s, buf, n);
     if (r < 0) {
@@ -471,7 +471,7 @@ static int sock_read_all(SocketFd s, uint8_t *buf, size_t n) {
   return 0;
 }
 
-static int sock_write_all(SocketFd s, const uint8_t *buf, size_t n) {
+static int sock_write_all(socket_handle_t s, const uint8_t *buf, size_t n) {
   while (n > 0) {
     ssize_t w = write(s, buf, n);
     if (w < 0) {
@@ -485,10 +485,10 @@ static int sock_write_all(SocketFd s, const uint8_t *buf, size_t n) {
   return 0;
 }
 
-static void sock_close(SocketFd s) { close(s); }
+static void sock_close(socket_handle_t s) { close(s); }
 
-static SocketFd connect_loopback(uint16_t port) {
-  SocketFd s = socket(AF_INET, SOCK_STREAM, 0);
+static socket_handle_t connect_loopback(uint16_t port) {
+  socket_handle_t s = socket(AF_INET, SOCK_STREAM, 0);
   if (s < 0) return INVALID_SOCK;
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -504,16 +504,16 @@ static SocketFd connect_loopback(uint16_t port) {
   return s;
 }
 
-static bool lib_open(const char *path, size_t path_len, LibHandle *out_h, char *err_buf, size_t err_cap) {
-  StrBuf sb = { err_buf, 0, err_cap };
+static bool lib_open(const char *path, size_t path_len, lib_handle_t *out_h, char *err_buf, size_t err_cap) {
+  struct str_buf sb = { err_buf, 0, err_cap };
   err_buf[0] = '\0';
-  char *path_z = sc_strndup(path, path_len);
-  if (!path_z) {
+  char *path_cstr = sc_strndup(path, path_len);
+  if (!path_cstr) {
     sb_append(&sb, "out of memory loading library");
     return false;
   }
-  void *h = dlopen(path_z, RTLD_NOW | RTLD_LOCAL);
-  sc_free(path_z);
+  void *h = dlopen(path_cstr, RTLD_NOW | RTLD_LOCAL);
+  sc_free(path_cstr);
   if (!h) {
     const char *e = dlerror();
     sb_append(&sb, e ? e : "dlopen failed");
@@ -523,8 +523,8 @@ static bool lib_open(const char *path, size_t path_len, LibHandle *out_h, char *
   return true;
 }
 
-static void *lib_sym(LibHandle h, const char *name) { return dlsym(h, name); }
-static void lib_close(LibHandle h) { dlclose(h); }
+static void *lib_sym(lib_handle_t h, const char *name) { return dlsym(h, name); }
+static void lib_close(lib_handle_t h) { dlclose(h); }
 
 #endif
 
@@ -532,40 +532,40 @@ static void lib_close(LibHandle h) { dlclose(h); }
 /* Library & Function Registry                                               */
 /* ========================================================================= */
 
-typedef struct {
+struct export_slot {
   char *name;
   size_t name_len;
   moonbit_sidecar_fn_t fn;
-} ExportSlot;
+};
 
-typedef struct LibEntry {
+struct lib_entry {
   uint32_t id;
-  LibHandle handle;
+  lib_handle_t handle;
   moonbit_sidecar_deinit_fn_t deinit_fn;
-  ExportSlot *exports;
+  struct export_slot *exports;
   size_t export_count;
   size_t active_calls;
   bool unloading;
-  struct LibEntry *next;
-} LibEntry;
+  struct lib_entry *next;
+};
 
-typedef struct FuncEntry {
+struct func_entry {
   uint32_t id;
   uint32_t lib_id;
   moonbit_sidecar_fn_t fn;
-  struct FuncEntry *next;
-} FuncEntry;
+  struct func_entry *next;
+};
 
-typedef struct {
-  Mutex mutex;
-  Cond cond;
+struct registry {
+  sc_mutex_t mutex;
+  sc_cond_t cond;
   uint32_t next_lib_id;
   uint32_t next_func_id;
-  LibEntry *libs;
-  FuncEntry *funcs;
-} Registry;
+  struct lib_entry *libs;
+  struct func_entry *funcs;
+};
 
-static void registry_init(Registry *reg) {
+static void registry_init(struct registry *reg) {
   mutex_init(&reg->mutex);
   cond_init(&reg->cond);
   reg->next_lib_id = 1;
@@ -574,21 +574,21 @@ static void registry_init(Registry *reg) {
   reg->funcs = NULL;
 }
 
-static LibEntry *registry_find_lib_locked(Registry *reg, uint32_t lib_id) {
-  for (LibEntry *e = reg->libs; e; e = e->next) {
+static struct lib_entry *registry_find_lib_locked(struct registry *reg, uint32_t lib_id) {
+  for (struct lib_entry *e = reg->libs; e; e = e->next) {
     if (e->id == lib_id) return e;
   }
   return NULL;
 }
 
-static FuncEntry *registry_find_func_locked(Registry *reg, uint32_t func_id) {
-  for (FuncEntry *f = reg->funcs; f; f = f->next) {
+static struct func_entry *registry_find_func_locked(struct registry *reg, uint32_t func_id) {
+  for (struct func_entry *f = reg->funcs; f; f = f->next) {
     if (f->id == func_id) return f;
   }
   return NULL;
 }
 
-static uint32_t registry_alloc_lib_id_locked(Registry *reg) {
+static uint32_t registry_alloc_lib_id_locked(struct registry *reg) {
   for (;;) {
     uint32_t id = reg->next_lib_id;
     reg->next_lib_id += 1;
@@ -597,7 +597,7 @@ static uint32_t registry_alloc_lib_id_locked(Registry *reg) {
   }
 }
 
-static uint32_t registry_alloc_func_id_locked(Registry *reg) {
+static uint32_t registry_alloc_func_id_locked(struct registry *reg) {
   for (;;) {
     uint32_t id = reg->next_func_id;
     reg->next_func_id += 1;
@@ -606,22 +606,22 @@ static uint32_t registry_alloc_func_id_locked(Registry *reg) {
   }
 }
 
-static void free_export_slots(ExportSlot *slots, size_t count) {
+static void free_export_slots(struct export_slot *slots, size_t count) {
   if (!slots) return;
   for (size_t i = 0; i < count; i++) sc_free(slots[i].name);
   sc_free(slots);
 }
 
-static void free_lib_entry(LibEntry *e) {
+static void free_lib_entry(struct lib_entry *e) {
   if (!e) return;
   free_export_slots(e->exports, e->export_count);
   sc_free(e);
 }
 
-static void remove_funcs_for_lib_locked(Registry *reg, uint32_t lib_id) {
-  FuncEntry **pp = &reg->funcs;
+static void registry_remove_funcs_for_lib_locked(struct registry *reg, uint32_t lib_id) {
+  struct func_entry **pp = &reg->funcs;
   while (*pp) {
-    FuncEntry *cur = *pp;
+    struct func_entry *cur = *pp;
     if (cur->lib_id == lib_id) {
       *pp = cur->next;
       sc_free(cur);
@@ -632,18 +632,18 @@ static void remove_funcs_for_lib_locked(Registry *reg, uint32_t lib_id) {
 }
 
 static bool registry_load(
-    Registry *reg,
+    struct registry *reg,
     const char *path,
     size_t path_len,
     uint32_t *out_lib_id,
     char *err_buf,
     size_t err_cap,
     uint16_t *out_err_code) {
-  StrBuf sb = { err_buf, 0, err_cap };
+  struct str_buf sb = { err_buf, 0, err_cap };
   err_buf[0] = '\0';
   *out_err_code = ERR_LIB_LOAD_FAILED;
 
-  LibHandle handle;
+  lib_handle_t handle;
   if (!lib_open(path, path_len, &handle, err_buf, err_cap)) {
     return false;
   }
@@ -683,7 +683,7 @@ static bool registry_load(
     return false;
   }
 
-  ExportSlot *slots = NULL;
+  struct export_slot *slots = NULL;
   size_t count = plugin->export_count;
   if (count > 0) {
     if (!plugin->exports) {
@@ -691,7 +691,7 @@ static bool registry_load(
       sb_append(&sb, "moonbit_sidecar_plugin exports is NULL with non-zero export_count");
       return false;
     }
-    slots = (ExportSlot *)sc_calloc(count, sizeof(ExportSlot));
+    slots = (struct export_slot *)sc_calloc(count, sizeof(struct export_slot));
     if (!slots) {
       lib_close(handle);
       *out_err_code = ERR_FRAME_TOO_LARGE;
@@ -708,8 +708,8 @@ static bool registry_load(
         sb_append(&sb, " has NULL name");
         return false;
       }
-      size_t nlen = sc_strlen(exp->name);
-      if (nlen == 0) {
+      size_t name_len = sc_strlen(exp->name);
+      if (name_len == 0) {
         free_export_slots(slots, count);
         lib_close(handle);
         sb_append(&sb, "export entry ");
@@ -721,21 +721,21 @@ static bool registry_load(
         free_export_slots(slots, count);
         lib_close(handle);
         sb_append(&sb, "export '");
-        sb_append_n(&sb, exp->name, nlen);
+        sb_append_n(&sb, exp->name, name_len);
         sb_append(&sb, "' has NULL function pointer");
         return false;
       }
       for (size_t j = 0; j < i; j++) {
-        if (slots[j].name_len == nlen && sc_memcmp(slots[j].name, exp->name, nlen) == 0) {
+        if (slots[j].name_len == name_len && sc_memcmp(slots[j].name, exp->name, name_len) == 0) {
           free_export_slots(slots, count);
           lib_close(handle);
           sb_append(&sb, "duplicate exported function '");
-          sb_append_n(&sb, exp->name, nlen);
+          sb_append_n(&sb, exp->name, name_len);
           sb_append(&sb, "'");
           return false;
         }
       }
-      slots[i].name = sc_strndup(exp->name, nlen);
+      slots[i].name = sc_strndup(exp->name, name_len);
       if (!slots[i].name) {
         free_export_slots(slots, count);
         lib_close(handle);
@@ -743,12 +743,12 @@ static bool registry_load(
         sb_append(&sb, "out of memory loading library");
         return false;
       }
-      slots[i].name_len = nlen;
+      slots[i].name_len = name_len;
       slots[i].fn = exp->fn;
     }
   }
 
-  LibEntry *entry = (LibEntry *)sc_calloc(1, sizeof(LibEntry));
+  struct lib_entry *entry = (struct lib_entry *)sc_calloc(1, sizeof(struct lib_entry));
   if (!entry) {
     free_export_slots(slots, count);
     lib_close(handle);
@@ -792,13 +792,13 @@ enum {
 };
 
 static int registry_find(
-    Registry *reg,
+    struct registry *reg,
     uint32_t lib_id,
     const char *symbol,
     size_t symbol_len,
     uint32_t *out_func_id) {
   mutex_lock(&reg->mutex);
-  LibEntry *lib = registry_find_lib_locked(reg, lib_id);
+  struct lib_entry *lib = registry_find_lib_locked(reg, lib_id);
   if (!lib || lib->unloading) {
     mutex_unlock(&reg->mutex);
     return FIND_INVALID_LIB;
@@ -817,7 +817,7 @@ static int registry_find(
     return FIND_SYMBOL_NOT_FOUND;
   }
 
-  FuncEntry *fe = (FuncEntry *)sc_malloc(sizeof(FuncEntry));
+  struct func_entry *fe = (struct func_entry *)sc_malloc(sizeof(struct func_entry));
   if (!fe) {
     mutex_unlock(&reg->mutex);
     return FIND_OOM;
@@ -835,17 +835,17 @@ static int registry_find(
 }
 
 static bool registry_acquire_call(
-    Registry *reg,
+    struct registry *reg,
     uint32_t func_id,
     uint32_t *out_lib_id,
     moonbit_sidecar_fn_t *out_fn) {
   mutex_lock(&reg->mutex);
-  FuncEntry *fe = registry_find_func_locked(reg, func_id);
+  struct func_entry *fe = registry_find_func_locked(reg, func_id);
   if (!fe) {
     mutex_unlock(&reg->mutex);
     return false;
   }
-  LibEntry *lib = registry_find_lib_locked(reg, fe->lib_id);
+  struct lib_entry *lib = registry_find_lib_locked(reg, fe->lib_id);
   if (!lib || lib->unloading) {
     mutex_unlock(&reg->mutex);
     return false;
@@ -857,9 +857,9 @@ static bool registry_acquire_call(
   return true;
 }
 
-static void registry_release_call(Registry *reg, uint32_t lib_id) {
+static void registry_release_call(struct registry *reg, uint32_t lib_id) {
   mutex_lock(&reg->mutex);
-  LibEntry *lib = registry_find_lib_locked(reg, lib_id);
+  struct lib_entry *lib = registry_find_lib_locked(reg, lib_id);
   if (lib && lib->active_calls > 0) {
     lib->active_calls -= 1;
     if (lib->active_calls == 0 && lib->unloading) {
@@ -869,21 +869,21 @@ static void registry_release_call(Registry *reg, uint32_t lib_id) {
   mutex_unlock(&reg->mutex);
 }
 
-static bool registry_unload(Registry *reg, uint32_t lib_id) {
+static bool registry_unload(struct registry *reg, uint32_t lib_id) {
   mutex_lock(&reg->mutex);
-  LibEntry *lib = registry_find_lib_locked(reg, lib_id);
+  struct lib_entry *lib = registry_find_lib_locked(reg, lib_id);
   if (!lib || lib->unloading) {
     mutex_unlock(&reg->mutex);
     return false;
   }
   lib->unloading = true;
-  remove_funcs_for_lib_locked(reg, lib_id);
+  registry_remove_funcs_for_lib_locked(reg, lib_id);
 
   while (lib->active_calls > 0) {
     cond_wait(&reg->cond, &reg->mutex);
   }
 
-  LibEntry **pp = &reg->libs;
+  struct lib_entry **pp = &reg->libs;
   while (*pp) {
     if (*pp == lib) {
       *pp = lib->next;
@@ -899,19 +899,19 @@ static bool registry_unload(Registry *reg, uint32_t lib_id) {
   return true;
 }
 
-static void registry_close_all(Registry *reg) {
+static void registry_close_all(struct registry *reg) {
   mutex_lock(&reg->mutex);
   while (reg->funcs) {
-    FuncEntry *f = reg->funcs;
+    struct func_entry *f = reg->funcs;
     reg->funcs = f->next;
     sc_free(f);
   }
-  for (LibEntry *e = reg->libs; e; e = e->next) {
+  for (struct lib_entry *e = reg->libs; e; e = e->next) {
     e->unloading = true;
   }
   for (;;) {
     bool any_active = false;
-    for (LibEntry *e = reg->libs; e; e = e->next) {
+    for (struct lib_entry *e = reg->libs; e; e = e->next) {
       if (e->active_calls > 0) {
         any_active = true;
         break;
@@ -920,12 +920,12 @@ static void registry_close_all(Registry *reg) {
     if (!any_active) break;
     cond_wait(&reg->cond, &reg->mutex);
   }
-  LibEntry *list = reg->libs;
+  struct lib_entry *list = reg->libs;
   reg->libs = NULL;
   mutex_unlock(&reg->mutex);
 
   while (list) {
-    LibEntry *next = list->next;
+    struct lib_entry *next = list->next;
     if (list->deinit_fn) list->deinit_fn();
     lib_close(list->handle);
     free_lib_entry(list);
@@ -965,7 +965,7 @@ static bool ctx_ensure_cap(struct moonbit_sidecar_ctx *st, size_t need) {
   return true;
 }
 
-static int c_write(moonbit_sidecar_ctx_t *ctx, const uint8_t *data, size_t len) {
+static int ctx_write(moonbit_sidecar_ctx_t *ctx, const uint8_t *data, size_t len) {
   ctx->reserved_cap = 0;
   if (len == 0) return 0;
   size_t cur = ctx->out_len - HEADER_LEN;
@@ -982,7 +982,7 @@ static int c_write(moonbit_sidecar_ctx_t *ctx, const uint8_t *data, size_t len) 
   return 0;
 }
 
-static uint8_t *c_reserve(moonbit_sidecar_ctx_t *ctx, size_t cap) {
+static uint8_t *ctx_reserve(moonbit_sidecar_ctx_t *ctx, size_t cap) {
   ctx->reserved_cap = 0;
   size_t cur = ctx->out_len - HEADER_LEN;
   if (cap > ctx->max_frame_size || cur > ctx->max_frame_size - cap) {
@@ -997,20 +997,20 @@ static uint8_t *c_reserve(moonbit_sidecar_ctx_t *ctx, size_t cap) {
   return ctx->out_buf + ctx->out_len;
 }
 
-static int c_commit(moonbit_sidecar_ctx_t *ctx, size_t written_len) {
+static int ctx_commit(moonbit_sidecar_ctx_t *ctx, size_t written_len) {
   if (written_len > ctx->reserved_cap) return -1;
   ctx->out_len += written_len;
   ctx->reserved_cap = 0;
   return 0;
 }
 
-static void c_reset(moonbit_sidecar_ctx_t *ctx) {
+static void ctx_reset(moonbit_sidecar_ctx_t *ctx) {
   ctx->out_len = HEADER_LEN;
   ctx->reserved_cap = 0;
   ctx->overflowed = false;
 }
 
-static bool c_is_cancelled(moonbit_sidecar_ctx_t *ctx) {
+static bool ctx_is_cancelled(moonbit_sidecar_ctx_t *ctx) {
   return atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ||
          atomic_load_explicit(ctx->closing_flag, memory_order_acquire);
 }
@@ -1018,27 +1018,27 @@ static bool c_is_cancelled(moonbit_sidecar_ctx_t *ctx) {
 static const moonbit_sidecar_api_t g_sidecar_api = {
   .abi_version = MOONBIT_SIDECAR_ABI_VERSION,
   .struct_size = (uint32_t)sizeof(moonbit_sidecar_api_t),
-  .write = c_write,
-  .reserve = c_reserve,
-  .commit = c_commit,
-  .reset = c_reset,
-  .is_cancelled = c_is_cancelled,
+  .write = ctx_write,
+  .reserve = ctx_reserve,
+  .commit = ctx_commit,
+  .reset = ctx_reset,
+  .is_cancelled = ctx_is_cancelled,
 };
 
 /* ========================================================================= */
 /* Server & worker tasks                                                     */
 /* ========================================================================= */
 
-typedef struct {
-  SocketFd sock;
+struct server {
+  socket_handle_t sock;
   uint32_t max_frame_size;
-  Mutex write_mutex;
-  Registry registry;
+  sc_mutex_t write_mutex;
+  struct registry registry;
   atomic_bool closing;
-  Mutex workers_mutex;
-  Cond workers_cond;
+  sc_mutex_t workers_mutex;
+  sc_cond_t workers_cond;
   size_t active_workers;
-} Server;
+};
 
 static void encode_header(uint8_t out[HEADER_LEN], uint8_t op, uint32_t req_id, uint32_t length) {
   out[0] = PROTOCOL_VERSION;
@@ -1048,14 +1048,14 @@ static void encode_header(uint8_t out[HEADER_LEN], uint8_t op, uint32_t req_id, 
   write_u32le(out + 8, length);
 }
 
-static int server_send_raw(Server *srv, const uint8_t *buf, size_t len) {
+static int server_send_raw(struct server *srv, const uint8_t *buf, size_t len) {
   mutex_lock(&srv->write_mutex);
   int rc = sock_write_all(srv->sock, buf, len);
   mutex_unlock(&srv->write_mutex);
   return rc;
 }
 
-static int server_send_frame(Server *srv, uint8_t op, uint32_t req_id, const uint8_t *payload, uint32_t len) {
+static int server_send_frame(struct server *srv, uint8_t op, uint32_t req_id, const uint8_t *payload, uint32_t len) {
   if (len <= 256u) {
     uint8_t buf[HEADER_LEN + 256u];
     encode_header(buf, op, req_id, len);
@@ -1071,7 +1071,7 @@ static int server_send_frame(Server *srv, uint8_t op, uint32_t req_id, const uin
   return rc;
 }
 
-static int server_send_error(Server *srv, uint32_t req_id, uint16_t code, const char *msg, size_t msg_len) {
+static int server_send_error(struct server *srv, uint32_t req_id, uint16_t code, const char *msg, size_t msg_len) {
   uint8_t hdr_code[HEADER_LEN + 2];
   encode_header(hdr_code, OP_ERROR, req_id, (uint32_t)(2u + msg_len));
   write_u16le(hdr_code + HEADER_LEN, code);
@@ -1082,17 +1082,17 @@ static int server_send_error(Server *srv, uint32_t req_id, uint16_t code, const 
   return rc;
 }
 
-static int server_send_error_str(Server *srv, uint32_t req_id, uint16_t code, const char *msg) {
+static int server_send_error_str(struct server *srv, uint32_t req_id, uint16_t code, const char *msg) {
   return server_send_error(srv, req_id, code, msg, sc_strlen(msg));
 }
 
-static void worker_begin(Server *srv) {
+static void worker_begin(struct server *srv) {
   mutex_lock(&srv->workers_mutex);
   srv->active_workers += 1;
   mutex_unlock(&srv->workers_mutex);
 }
 
-static void worker_end(Server *srv) {
+static void worker_end(struct server *srv) {
   mutex_lock(&srv->workers_mutex);
   srv->active_workers -= 1;
   if (srv->active_workers == 0) {
@@ -1101,7 +1101,7 @@ static void worker_end(Server *srv) {
   mutex_unlock(&srv->workers_mutex);
 }
 
-static void server_wait_workers(Server *srv) {
+static void server_wait_workers(struct server *srv) {
   mutex_lock(&srv->workers_mutex);
   while (srv->active_workers > 0) {
     cond_wait(&srv->workers_cond, &srv->workers_mutex);
@@ -1109,15 +1109,15 @@ static void server_wait_workers(Server *srv) {
   mutex_unlock(&srv->workers_mutex);
 }
 
-typedef struct {
-  Server *srv;
+struct unload_task {
+  struct server *srv;
   uint32_t req_id;
   uint32_t lib_id;
-} UnloadTask;
+};
 
 static void run_unload_task(void *arg) {
-  UnloadTask *t = (UnloadTask *)arg;
-  Server *srv = t->srv;
+  struct unload_task *t = (struct unload_task *)arg;
+  struct server *srv = t->srv;
   uint32_t req_id = t->req_id;
   uint32_t lib_id = t->lib_id;
   sc_free(t);
@@ -1130,17 +1130,17 @@ static void run_unload_task(void *arg) {
   worker_end(srv);
 }
 
-typedef struct {
-  Server *srv;
+struct call_task {
+  struct server *srv;
   uint32_t req_id;
   uint32_t func_id;
   uint8_t *input;
   size_t input_len;
-} CallTask;
+};
 
 static void run_call_task(void *arg) {
-  CallTask *t = (CallTask *)arg;
-  Server *srv = t->srv;
+  struct call_task *t = (struct call_task *)arg;
+  struct server *srv = t->srv;
   uint32_t req_id = t->req_id;
   uint32_t func_id = t->func_id;
   uint8_t *input = t->input;
@@ -1190,7 +1190,7 @@ static void run_call_task(void *arg) {
   worker_end(srv);
 }
 
-static int drain_payload(SocketFd sock, uint32_t len) {
+static int drain_payload(socket_handle_t sock, uint32_t len) {
   uint8_t scratch[512];
   while (len > 0) {
     size_t chunk = len > sizeof(scratch) ? sizeof(scratch) : (size_t)len;
@@ -1200,7 +1200,7 @@ static int drain_payload(SocketFd sock, uint32_t len) {
   return 0;
 }
 
-static int send_hello(Server *srv, const uint8_t token[TOKEN_LEN]) {
+static int server_send_hello(struct server *srv, const uint8_t token[TOKEN_LEN]) {
   const char *os_name = HOST_OS;
   const char *arch_name = HOST_ARCH;
   const char *lib_ext = HOST_LIB_EXT;
@@ -1235,8 +1235,8 @@ static int send_hello(Server *srv, const uint8_t token[TOKEN_LEN]) {
   return server_send_frame(srv, OP_HELLO, 0, buf, (uint32_t)pos);
 }
 
-static int server_run(Server *srv, const uint8_t token[TOKEN_LEN]) {
-  if (send_hello(srv, token) != 0) return 1;
+static int server_run(struct server *srv, const uint8_t token[TOKEN_LEN]) {
+  if (server_send_hello(srv, token) != 0) return 1;
 
   for (;;) {
     uint8_t hdr[HEADER_LEN];
@@ -1302,7 +1302,7 @@ static int server_run(Server *srv, const uint8_t token[TOKEN_LEN]) {
         if (sock_read_all(srv->sock, id_bytes, 4) != 0) goto done;
         uint32_t lib_id = read_u32le(id_bytes);
 
-        UnloadTask *task = (UnloadTask *)sc_malloc(sizeof(UnloadTask));
+        struct unload_task *task = (struct unload_task *)sc_malloc(sizeof(struct unload_task));
         if (!task) {
           server_send_error_str(srv, req_id, ERR_FRAME_TOO_LARGE, "out of memory unloading library");
           break;
@@ -1374,7 +1374,7 @@ static int server_run(Server *srv, const uint8_t token[TOKEN_LEN]) {
           sc_free_aligned16(input);
           goto done;
         }
-        CallTask *task = (CallTask *)sc_malloc(sizeof(CallTask));
+        struct call_task *task = (struct call_task *)sc_malloc(sizeof(struct call_task));
         if (!task) {
           sc_free_aligned16(input);
           server_send_error_str(srv, req_id, ERR_FRAME_TOO_LARGE, "out of memory preparing call");
@@ -1477,10 +1477,10 @@ static int run_server_main(int argc, char **argv, const char *env_token) {
   uint8_t token[TOKEN_LEN];
   if (!has_port || !parse_hex_token(token_hex, token)) return 1;
 
-  SocketFd sock = connect_loopback(port);
+  socket_handle_t sock = connect_loopback(port);
   if (sock == INVALID_SOCK) return 1;
 
-  Server srv;
+  struct server srv;
   memset(&srv, 0, sizeof(srv));
   srv.sock = sock;
   srv.max_frame_size = max_frame_size;
