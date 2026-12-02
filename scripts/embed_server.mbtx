@@ -243,7 +243,10 @@ async fn main {
     }
     let raw = @fs.read_binary("\{plat_dir}/\{filename}")
     let sha = sha256_hex(raw)
-    let gz = @gzip.compress(raw[:])
+    let gz = @gzip.compress(raw[:], strategy=@gzip.Strategy::optimal())
+    guard @gzip.decompress(gz[:]) == raw else {
+      fail("gzip round-trip verification failed for \{plat}/\{filename}")
+    }
     entries.push({
       platform: plat,
       filename,

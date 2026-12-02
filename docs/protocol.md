@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-`sidecar` provides a cross-platform dynamic-library RPC bridge between a MoonBit client (supporting `wasm` and `native` targets via `moonbitlang/async`) and a lightweight native server implemented in Zig.
+`sidecar` provides a cross-platform dynamic-library RPC bridge between a MoonBit client (supporting `wasm` and `native` targets via `moonbitlang/async`) and a lightweight native server implemented in C11 (cross-compiled via `zig cc`).
 
 Downstream library authors compile a small native shared library (`.dylib` / `.so` / `.dll`) exporting a single `moonbit_sidecar_plugin` descriptor conforming to `include/moonbit_sidecar.h`, and MoonBit code loads and calls its registered functions over a multiplexed binary RPC channel.
 
@@ -166,7 +166,7 @@ moonbit_sidecar_plugin(void) {
   - `FIND` looks up names strictly in the validated `exports[]` table rather than calling `dlsym`.
 - **Memory ownership**:
   - `input` is read-only and valid for the duration of the call (16-byte aligned).
-  - Output bytes are written through `api->write` or zero-copy `api->reserve`/`api->commit` (with `api->reset` to discard partial output before writing an alternative payload). The underlying buffer is owned and reclaimed by the Zig sidecar after the call returns—**no `free` callback is required**, avoiding cross-DLL heap mismatches (especially on Windows).
+  - Output bytes are written through `api->write` or zero-copy `api->reserve`/`api->commit` (with `api->reset` to discard partial output before writing an alternative payload). The underlying buffer is owned and reclaimed by the sidecar server after the call returns—**no `free` callback is required**, avoiding cross-DLL heap mismatches (especially on Windows).
   - Plugins manage any internal temporary allocations using their own stack/heap.
 - **Error handling**:
   - Business/application errors are encoded in user space inside the output bytes written via `api` (for example, a leading status byte + structured fields like `errno`).

@@ -34,69 +34,127 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the sidecar server");
     run_step.dependOn(&run_cmd.step);
 
-    // Unit tests.
-    const test_mod = b.createModule(.{
-        .root_source_file = b.path("src/protocol.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const unit_tests = b.addTest(.{
-        .root_module = test_mod,
-    });
-    const run_unit_tests = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run Zig unit tests");
-    test_step.dependOn(&run_unit_tests.step);
-
-    // Cross-compilation matrix step (`zig build dist`).
-    const dist_step = b.step("dist", "Cross-compile sidecar-server for all supported platforms");
+    // Cross-compilation matrix step (`zig build dist`) using `zig cc` directly
+    // for minimal binaries (POSIX links system libc; Windows uses `-nostdlib`).
+    const dist_step = b.step("dist", "Cross-compile minimal sidecar-server binaries for all supported platforms");
     const DistTarget = struct {
         name: []const u8,
-        query: std.Target.Query,
+        zig_target: []const u8,
+        filename: []const u8,
+        no_crt: bool,
+        posix_libs: []const []const u8,
     };
     const dist_targets = [_]DistTarget{
         .{
             .name = "macos-aarch64",
-            .query = .{ .cpu_arch = .aarch64, .os_tag = .macos },
+            .zig_target = "aarch64-macos.11.0",
+            .filename = "sidecar-server",
+            .no_crt = false,
+            .posix_libs = &.{},
         },
         .{
             .name = "macos-x86_64",
-            .query = .{ .cpu_arch = .x86_64, .os_tag = .macos },
+            .zig_target = "x86_64-macos.11.0",
+            .filename = "sidecar-server",
+            .no_crt = false,
+            .posix_libs = &.{},
         },
         .{
             .name = "linux-x86_64",
-            .query = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .gnu,
-                .glibc_version = .{ .major = 2, .minor = 17, .patch = 0 },
-            },
+            .zig_target = "x86_64-linux-gnu.2.17",
+            .filename = "sidecar-server",
+            .no_crt = false,
+            .posix_libs = &.{ "-lpthread", "-ldl" },
         },
         .{
             .name = "linux-aarch64",
-            .query = .{
-                .cpu_arch = .aarch64,
-                .os_tag = .linux,
-                .abi = .gnu,
-                .glibc_version = .{ .major = 2, .minor = 17, .patch = 0 },
-            },
+            .zig_target = "aarch64-linux-gnu.2.17",
+            .filename = "sidecar-server",
+            .no_crt = false,
+            .posix_libs = &.{ "-lpthread", "-ldl" },
         },
         .{
             .name = "windows-x86_64",
-            .query = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .windows,
-                .abi = .gnu,
-            },
+            .zig_target = "x86_64-windows-gnu",
+            .filename = "sidecar-server.exe",
+            .no_crt = true,
+            .posix_libs = &.{},
         },
     };
 
     for (dist_targets) |dt| {
-        const resolved = b.resolveTargetQuery(dt.query);
-        const exe = addServerExecutable(b, "sidecar-server", resolved, .ReleaseSmall);
-        const install = b.addInstallArtifact(exe, .{
-            .dest_dir = .{ .override = .{ .custom = b.fmt("dist/{s}", .{dt.name}) } },
-        });
+        const out_file = addMinimalDistBinary(b, dt.zig_target, dt.filename, dt.no_crt, dt.posix_libs);
+        const install = b.addInstallFileWithDir(
+            out_file,
+            .{ .custom = b.fmt("dist/{s}", .{dt.name}) },
+            dt.filename,
+        );
         dist_step.dependOn(&install.step);
+    }
+}
+
+fn addMinimalDistBinary(
+    b: *std.Build,
+    zig_target: []const u8,
+    filename: []const u8,
+    no_crt: bool,
+    posix_libs: []const []const u8,
+) std.Build.LazyPath {
+    if (no_crt) {
+        const compile = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "cc",
+            "-target",
+            zig_target,
+            "-std=c11",
+            "-Oz",
+            "-Wall",
+            "-Wextra",
+            "-fno-builtin",
+            "-fno-unwind-tables",
+            "-fno-asynchronous-unwind-tables",
+            "-c",
+        });
+        compile.addPrefixedDirectoryArg("-I", b.path("../include"));
+        compile.addArg("-o");
+        const obj = compile.addOutputFileArg("sidecar_server.o");
+        compile.addFileArg(b.path("src/sidecar_server.c"));
+
+        const link = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "cc",
+            "-target",
+            zig_target,
+            "-nostdlib",
+            "-s",
+            "-Wl,-e,mainCRTStartup",
+            "-Wl,--subsystem,console",
+            "-o",
+        });
+        const exe = link.addOutputFileArg(filename);
+        link.addFileArg(obj);
+        link.addArgs(&.{ "-lkernel32", "-lws2_32" });
+        return exe;
+    } else {
+        const cc = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "cc",
+            "-target",
+            zig_target,
+            "-std=c11",
+            "-Oz",
+            "-s",
+            "-Wall",
+            "-Wextra",
+            "-fno-unwind-tables",
+            "-fno-asynchronous-unwind-tables",
+            "-o",
+        });
+        const exe = cc.addOutputFileArg(filename);
+        cc.addPrefixedDirectoryArg("-I", b.path("../include"));
+        cc.addFileArg(b.path("src/sidecar_server.c"));
+        cc.addArgs(posix_libs);
+        return exe;
     }
 }
 
@@ -107,21 +165,35 @@ fn addServerExecutable(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     const os_tag = target.result.os.tag;
+    const is_windows = (os_tag == .windows);
     const mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = (optimize != .Debug),
-        // Link libc on POSIX so dlopen/dlsym/dlclose use the system dynamic linker
-        // (static musl does not support dlopen of external shared libraries).
-        .link_libc = (os_tag != .windows),
+        .link_libc = !is_windows,
     });
-    if (os_tag == .windows) {
-        mod.linkSystemLibrary("ws2_32", .{});
+    mod.addIncludePath(b.path("../include"));
+    mod.addCSourceFile(.{
+        .file = b.path("src/sidecar_server.c"),
+        .flags = if (is_windows)
+            &.{ "-std=c11", "-Wall", "-Wextra", "-fno-builtin" }
+        else
+            &.{ "-std=c11", "-Wall", "-Wextra" },
+    });
+    if (is_windows) {
         mod.linkSystemLibrary("kernel32", .{});
+        mod.linkSystemLibrary("ws2_32", .{});
+    } else if (os_tag == .linux) {
+        mod.linkSystemLibrary("pthread", .{});
+        mod.linkSystemLibrary("dl", .{});
     }
-    return b.addExecutable(.{
+    const exe = b.addExecutable(.{
         .name = name,
         .root_module = mod,
     });
+    if (is_windows) {
+        exe.entry = .{ .symbol_name = "mainCRTStartup" };
+        exe.subsystem = .Console;
+    }
+    return exe;
 }

@@ -112,7 +112,7 @@ async fn accept_handshake(
 }
 
 ///|
-/// Spawn a Zig sidecar server managed by `group`, establish a
+/// Spawn a native sidecar server managed by `group`, establish a
 /// token-authenticated loopback TCP connection, and verify the `HELLO`
 /// handshake.
 ///
@@ -167,7 +167,7 @@ pub async fn spawn(
 }
 
 ///|
-/// Open a standalone Zig sidecar server not tied to a `@async.TaskGroup`.
+/// Open a standalone native sidecar server not tied to a `@async.TaskGroup`.
 ///
 /// The caller is responsible for calling `sidecar.close()` and `sidecar.wait()`
 /// to cleanly shut down and reap the child process.
