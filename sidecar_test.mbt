@@ -18,12 +18,6 @@ fn u32le_bytes(v : UInt) -> Bytes {
 }
 
 ///|
-fn parse_u32le(b : Bytes) -> UInt raise {
-  guard b[:] is [u32le(v)] else { fail("expected 4 bytes") }
-  v
-}
-
-///|
 async test "sidecar echo, add_u32, error, unload, and EOF close" {
   @async.with_task_group(group => {
     let sidecar = @sidecar.spawn(group)
@@ -42,35 +36,45 @@ async test "sidecar echo, add_u32, error, unload, and EOF close" {
     let empty_out = echo_fn.call(b""[:])
     inspect(empty_out.length(), content="0")
 
-    // 2. add_u32 (reserve_out + commit_out zero-copy)
+    // 2. add_u32 (reserve + commit zero-copy with user-space ok/err tag)
     let add_fn = library.find("add_u32")
     let arg_buf = @buffer.Buffer(capacity=8)
-    arg_buf.write_bytes(u32le_bytes(17U))
-    arg_buf.write_bytes(u32le_bytes(25U))
+    arg_buf.write_bytesview(u32le_bytes(17U))
+    arg_buf.write_bytesview(u32le_bytes(25U))
     let sum_bytes = add_fn.call(arg_buf.to_bytes()[:])
-    inspect(parse_u32le(sum_bytes), content="42")
+    guard sum_bytes[:] is [b'\x00', u32le(sum)] else {
+      fail("expected ok tag + u32le sum")
+    }
+    inspect(sum, content="42")
 
-    // 3. Plugin error forwarding (ERROR frame)
-    let fail_fn = library.find("fail_always")
-    let err_seen = try {
-      let _ = fail_fn.call(b"boom"[:])
+    // 3. User-space error encoding + api->reset discarding partial output
+    let reset_fn = library.find("partial_then_reset")
+    let reset_out = reset_fn.call(b"boom"[:])
+    guard reset_out[:] is [b'\x01', .. err_msg] else {
+      fail("expected user-space error tag")
+    }
+    inspect(@utf8.decode_lossy(err_msg), content="user error: boom")
+
+    // 4. Missing symbol raises typed SymbolNotFound
+    let missing_sym = try {
+      let _ = library.find("does_not_exist")
       "unexpected ok"
     } catch {
-      @sidecar.RemoteError(code~, message~) => "\{code}:\{message}"
+      @sidecar.SymbolNotFound(sym) => "missing:\{sym}"
       other => "other: \{other}"
     }
-    inspect(err_seen, content="4660:plugin failure: boom")
+    inspect(missing_sym, content="missing:does_not_exist")
 
-    // 4. Unload invalidates both existing function handles and future finds
+    // 5. Unload invalidates both existing function handles and future finds
     library.unload()
     let after_unload = try {
       let _ = echo_fn.call(b"x"[:])
       "unexpected ok"
     } catch {
-      @sidecar.RemoteError(code~, ..) => "code=\{code}"
+      @sidecar.InvalidFunction => "invalid-function"
       other => "other: \{other}"
     }
-    inspect(after_unload, content="code=6")
+    inspect(after_unload, content="invalid-function")
     let find_after_unload = try {
       let _ = library.find("echo")
       "unexpected ok"
@@ -80,7 +84,7 @@ async test "sidecar echo, add_u32, error, unload, and EOF close" {
     }
     inspect(find_after_unload, content="unloaded")
 
-    // 5. Closing the TCP transport triggers clean exit (code 0)
+    // 6. Closing the TCP transport triggers clean exit (code 0)
     sidecar.close()
     inspect(sidecar.wait(), content="0")
   })
@@ -98,14 +102,14 @@ async test "sidecar concurrent out-of-order calls" {
 
     let slow_input = {
       let b = @buffer.Buffer(capacity=16)
-      b.write_bytes(u32le_bytes(120U))
-      b.write_bytes(b"slow")
+      b.write_bytesview(u32le_bytes(120U))
+      b.write_bytesview(b"slow")
       b.to_bytes()
     }
     let fast_input = {
       let b = @buffer.Buffer(capacity=16)
-      b.write_bytes(u32le_bytes(10U))
-      b.write_bytes(b"fast")
+      b.write_bytesview(u32le_bytes(10U))
+      b.write_bytesview(b"fast")
       b.to_bytes()
     }
 
@@ -145,8 +149,8 @@ async test "sidecar standalone open without TaskGroup and timeout cancellation" 
   // Cancelling a slow call via timeout must NOT corrupt the TCP stream for later calls
   let slow_input = {
     let b = @buffer.Buffer(capacity=16)
-    b.write_bytes(u32le_bytes(150U))
-    b.write_bytes(b"late")
+    b.write_bytesview(u32le_bytes(150U))
+    b.write_bytesview(b"late")
     b.to_bytes()
   }
   let timed_out = @async.with_timeout_opt(20, () => slow_fn.call(slow_input[:]))

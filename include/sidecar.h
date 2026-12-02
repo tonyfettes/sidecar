@@ -25,9 +25,12 @@ typedef struct sidecar_ctx sidecar_ctx_t;
 /*
  * Host API table passed to every plugin function call.
  *
- * Output and error buffers are owned by the sidecar server and reclaimed
- * automatically after the plugin function returns. Plugins do not need to
- * free buffers obtained from this table.
+ * The output buffer is owned by the sidecar server and reclaimed automatically
+ * after the plugin function returns. Plugins do not need to free buffers
+ * obtained from this table.
+ *
+ * Application-level success vs. error encoding is entirely owned by the plugin
+ * and its MoonBit caller within the output byte stream.
  */
 typedef struct sidecar_api {
   /* Equals SIDECAR_ABI_VERSION (1). */
@@ -37,30 +40,30 @@ typedef struct sidecar_api {
    * Append `len` bytes from `data` to the call's output buffer.
    * Returns 0 on success, non-zero on error (e.g., OOM or max_frame_size exceeded).
    */
-  int (*write_out)(sidecar_ctx_t *ctx, const uint8_t *data, size_t len);
+  int (*write)(sidecar_ctx_t *ctx, const uint8_t *data, size_t len);
 
   /*
-   * Zero-copy output API (pair with `commit_out`):
+   * Zero-copy output API (pair with `commit`):
    * Reserve at least `cap` contiguous writable bytes at the end of the output buffer.
    * Returns NULL on error (OOM or max_frame_size exceeded).
-   * The returned pointer is invalidated by any subsequent `write_out`,
-   * `reserve_out`, or `commit_out` call.
+   * The returned pointer is invalidated by any subsequent `write`, `reserve`,
+   * `commit`, or `reset` call.
    */
-  uint8_t *(*reserve_out)(sidecar_ctx_t *ctx, size_t cap);
+  uint8_t *(*reserve)(sidecar_ctx_t *ctx, size_t cap);
 
   /*
    * Commit `written_len` bytes previously written into the pointer returned by
-   * `reserve_out`. `written_len` must be <= the reserved `cap`.
+   * `reserve`. `written_len` must be <= the reserved `cap`.
    * Returns 0 on success, non-zero on invalid length.
    */
-  int (*commit_out)(sidecar_ctx_t *ctx, size_t written_len);
+  int (*commit)(sidecar_ctx_t *ctx, size_t written_len);
 
   /*
-   * Append UTF-8 diagnostic bytes to the call's error message buffer.
-   * Used when the plugin function returns a non-zero error code.
-   * Returns 0 on success, non-zero on error.
+   * Discard all bytes written to the output buffer so far in this call.
+   * Useful when a plugin encounters an error mid-write and wants to emit a
+   * user-defined error payload instead.
    */
-  int (*write_err)(sidecar_ctx_t *ctx, const uint8_t *data, size_t len);
+  void (*reset)(sidecar_ctx_t *ctx);
 
   /*
    * Cooperative cancellation check.
@@ -74,12 +77,11 @@ typedef struct sidecar_api {
  *
  * - `input` is valid for the duration of the call and is 16-byte aligned when
  *   `input_len > 0`.
- * - Return 0 on success (server sends CALLED with the output buffer).
- * - Return non-zero uint16_t on failure (server discards output and sends ERROR
- *   with `code = return_value` and UTF-8 message from the error buffer).
- *   Plugin-specific error codes should use 0x1000..0xFFFF.
+ * - Write any output (including user-defined error payloads) via `api`.
+ * - If `api->write` / `api->reserve` overflows `max_frame_size` (and is not
+ *   cleared by `api->reset`), the sidecar reports a framework error frame.
  */
-typedef uint16_t (*sidecar_fn_t)(
+typedef void (*sidecar_fn_t)(
     const sidecar_api_t *api,
     sidecar_ctx_t *ctx,
     const uint8_t *input,

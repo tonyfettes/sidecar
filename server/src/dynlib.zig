@@ -5,10 +5,10 @@ pub const SidecarCtx = opaque {};
 
 pub const SidecarApi = extern struct {
     abi_version: u32,
-    write_out: *const fn (ctx: *SidecarCtx, data: [*]const u8, len: usize) callconv(.c) c_int,
-    reserve_out: *const fn (ctx: *SidecarCtx, cap: usize) callconv(.c) ?[*]u8,
-    commit_out: *const fn (ctx: *SidecarCtx, written_len: usize) callconv(.c) c_int,
-    write_err: *const fn (ctx: *SidecarCtx, data: [*]const u8, len: usize) callconv(.c) c_int,
+    write: *const fn (ctx: *SidecarCtx, data: [*]const u8, len: usize) callconv(.c) c_int,
+    reserve: *const fn (ctx: *SidecarCtx, cap: usize) callconv(.c) ?[*]u8,
+    commit: *const fn (ctx: *SidecarCtx, written_len: usize) callconv(.c) c_int,
+    reset: *const fn (ctx: *SidecarCtx) callconv(.c) void,
     is_cancelled: *const fn (ctx: *SidecarCtx) callconv(.c) bool,
 };
 
@@ -17,7 +17,7 @@ pub const SidecarFn = *const fn (
     ctx: *SidecarCtx,
     input: [*]const u8,
     input_len: usize,
-) callconv(.c) u16;
+) callconv(.c) void;
 
 pub const LibInitFn = *const fn () callconv(.c) i32;
 pub const LibDeinitFn = *const fn () callconv(.c) void;

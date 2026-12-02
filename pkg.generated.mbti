@@ -24,7 +24,14 @@ pub(all) suberror SidecarError {
   FrameTooLarge(length~ : UInt32, max~ : UInt32)
   UnknownOpcode(Byte)
   MalformedFrame
-  RemoteError(code~ : UInt16, message~ : String)
+  LoadFailed(String)
+  SymbolNotFound(String)
+  InvalidLibrary
+  InvalidFunction
+  OutputLimitExceeded
+  Cancelled
+  UnsupportedOperation
+  UnknownServerError(code~ : UInt16, message~ : String)
 }
 
 // Types and methods

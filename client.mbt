@@ -82,7 +82,7 @@ async fn accept_handshake(
   startup_timeout_ms : Int,
 ) -> (@socket.Tcp, ServerInfo) {
   @async.with_timeout(startup_timeout_ms, () => {
-    let (conn, _) = listener.accept()
+    let conn = listener.accept()
     errdefer conn.close()
     let raw_hdr = conn.read_exactly(HEADER_LEN)
     let hdr = decode_header(raw_hdr[:])
@@ -132,18 +132,8 @@ pub async fn spawn(
   let (expected_token, token_hex) = generate_token()
 
   let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
-  let port = listener.addr.port
+  let port = listener.local_addr().port
   let env_map = build_env_map(extra_env, token_hex)
-
-  let close_on_cancel : Ref[(() -> Unit)?] = Ref(None)
-  let fallback_cancel = @process.graceful_cancel(timeout=1000)
-  let cancel_handler = @process.CancellationHandler(pid => {
-    if close_on_cancel.val is Some(close_fn) {
-      close_fn()
-    }
-    @async.sleep(shutdown_timeout_ms)
-    (fallback_cancel.0)(pid)
-  })
 
   let child = @process.spawn(
     group,
@@ -151,7 +141,7 @@ pub async fn spawn(
     ["--port", port.to_string()],
     extra_env=env_map,
     inherit_env=true,
-    cancel_handler~,
+    cancel_handler=@process.graceful_cancel(timeout=shutdown_timeout_ms),
     no_wait=true,
   )
 
@@ -172,7 +162,7 @@ pub async fn spawn(
     closed: false,
     orphan_exit: None,
   }
-  close_on_cancel.val = Some(() => sidecar.close())
+  group.add_defer(() => sidecar.close())
   sidecar
 }
 
@@ -189,7 +179,7 @@ pub async fn open(
   let (expected_token, token_hex) = generate_token()
 
   let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
-  let port = listener.addr.port
+  let port = listener.local_addr().port
   let env_map = build_env_map(extra_env, token_hex)
 
   let proc = {

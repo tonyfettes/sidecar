@@ -86,8 +86,22 @@ pub(all) suberror SidecarError {
   UnknownOpcode(Byte)
   /// Frame structure was truncated, corrupted, or unexpected for the request.
   MalformedFrame
-  /// Error returned by the sidecar server (0x0001..0x0FFF) or plugin (0x1000..0xFFFF).
-  RemoteError(code~ : UInt16, message~ : String)
+  /// Server failed to open a shared library or `sidecar_lib_init` returned non-zero.
+  LoadFailed(String)
+  /// Server could not find the requested symbol in the library.
+  SymbolNotFound(String)
+  /// Referenced library handle does not exist or has already been unloaded.
+  InvalidLibrary
+  /// Referenced function handle does not exist or its library was unloaded.
+  InvalidFunction
+  /// Server rejected the request/output due to frame size limit or OOM.
+  OutputLimitExceeded
+  /// Request was cancelled on the server.
+  Cancelled
+  /// Operation is not supported by this server version.
+  UnsupportedOperation
+  /// Unrecognized framework error code from a newer server version.
+  UnknownServerError(code~ : UInt16, message~ : String)
 }
 
 ///|
@@ -225,8 +239,20 @@ fn decode_hello(payload : BytesView) -> HelloPayload raise SidecarError {
 ///|
 fn decode_error(payload : BytesView) -> SidecarError {
   match payload {
-    [u16le(code), .. msg] =>
-      RemoteError(code=code.to_uint16(), message=@utf8.decode_lossy(msg))
+    [u16le(code), .. msg] => {
+      let message = @utf8.decode_lossy(msg)
+      match code {
+        0x0001U => MalformedFrame
+        0x0002U => LoadFailed(message)
+        0x0003U => InvalidLibrary
+        0x0005U => SymbolNotFound(message)
+        0x0006U => InvalidFunction
+        0x0007U => OutputLimitExceeded
+        0x0008U => Cancelled
+        0x0009U => UnsupportedOperation
+        _ => UnknownServerError(code=code.to_uint16(), message~)
+      }
+    }
     _ => MalformedFrame
   }
 }

@@ -9,8 +9,6 @@ const CallState = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     /// First `protocol.header_len` (12) bytes reserved for the CALLED header.
     out_buf: std.ArrayList(u8) = .empty,
-    /// First `protocol.header_len + 2` (14) bytes reserved for ERROR header + u16le code.
-    err_buf: std.ArrayList(u8) = .empty,
     reserved_cap: usize = 0,
     overflowed: bool = false,
 
@@ -25,14 +23,11 @@ const CallState = struct {
             .closing_flag = closing_flag,
         };
         try state.out_buf.resize(gpa, protocol.header_len);
-        errdefer state.out_buf.deinit(gpa);
-        try state.err_buf.resize(gpa, protocol.header_len + 2);
         return state;
     }
 
     fn deinit(self: *CallState) void {
         self.out_buf.deinit(self.gpa);
-        self.err_buf.deinit(self.gpa);
     }
 
     fn fromOpaque(ctx: *dynlib.SidecarCtx) *CallState {
@@ -46,13 +41,9 @@ const CallState = struct {
     fn outPayloadLen(self: *const CallState) usize {
         return self.out_buf.items.len - protocol.header_len;
     }
-
-    fn errMsgLen(self: *const CallState) usize {
-        return self.err_buf.items.len - (protocol.header_len + 2);
-    }
 };
 
-fn cWriteOut(ctx: *dynlib.SidecarCtx, data: [*]const u8, len: usize) callconv(.c) c_int {
+fn cWrite(ctx: *dynlib.SidecarCtx, data: [*]const u8, len: usize) callconv(.c) c_int {
     const state = CallState.fromOpaque(ctx);
     state.reserved_cap = 0;
     if (len == 0) return 0;
@@ -68,7 +59,7 @@ fn cWriteOut(ctx: *dynlib.SidecarCtx, data: [*]const u8, len: usize) callconv(.c
     return 0;
 }
 
-fn cReserveOut(ctx: *dynlib.SidecarCtx, cap: usize) callconv(.c) ?[*]u8 {
+fn cReserve(ctx: *dynlib.SidecarCtx, cap: usize) callconv(.c) ?[*]u8 {
     const state = CallState.fromOpaque(ctx);
     state.reserved_cap = 0;
     const cur = state.outPayloadLen();
@@ -84,7 +75,7 @@ fn cReserveOut(ctx: *dynlib.SidecarCtx, cap: usize) callconv(.c) ?[*]u8 {
     return state.out_buf.items.ptr + state.out_buf.items.len;
 }
 
-fn cCommitOut(ctx: *dynlib.SidecarCtx, written_len: usize) callconv(.c) c_int {
+fn cCommit(ctx: *dynlib.SidecarCtx, written_len: usize) callconv(.c) c_int {
     const state = CallState.fromOpaque(ctx);
     if (written_len > state.reserved_cap) {
         return -1;
@@ -94,16 +85,11 @@ fn cCommitOut(ctx: *dynlib.SidecarCtx, written_len: usize) callconv(.c) c_int {
     return 0;
 }
 
-fn cWriteErr(ctx: *dynlib.SidecarCtx, data: [*]const u8, len: usize) callconv(.c) c_int {
+fn cReset(ctx: *dynlib.SidecarCtx) callconv(.c) void {
     const state = CallState.fromOpaque(ctx);
-    if (len == 0) return 0;
-    const max_err = state.max_frame_size - 2;
-    const cur = state.errMsgLen();
-    if (len > max_err or cur > max_err - len) {
-        return -1;
-    }
-    state.err_buf.appendSlice(state.gpa, data[0..len]) catch return -1;
-    return 0;
+    state.out_buf.items.len = protocol.header_len;
+    state.reserved_cap = 0;
+    state.overflowed = false;
 }
 
 fn cIsCancelled(ctx: *dynlib.SidecarCtx) callconv(.c) bool {
@@ -113,10 +99,10 @@ fn cIsCancelled(ctx: *dynlib.SidecarCtx) callconv(.c) bool {
 
 const sidecar_api: dynlib.SidecarApi = .{
     .abi_version = protocol.abi_version,
-    .write_out = cWriteOut,
-    .reserve_out = cReserveOut,
-    .commit_out = cCommitOut,
-    .write_err = cWriteErr,
+    .write = cWrite,
+    .reserve = cReserve,
+    .commit = cCommit,
+    .reset = cReset,
     .is_cancelled = cIsCancelled,
 };
 
@@ -284,7 +270,7 @@ pub const Server = struct {
                 try self.sendFrame(.found, req_id, &out);
             },
             .invalid_lib => try self.sendError(req_id, .invalid_lib_id, "invalid or unloaded lib_id"),
-            .symbol_not_found => try self.sendError(req_id, .symbol_not_found, "symbol not found"),
+            .symbol_not_found => try self.sendError(req_id, .symbol_not_found, symbol),
         }
     }
 
@@ -311,31 +297,19 @@ pub const Server = struct {
         };
         defer state.deinit();
 
-        const code = acquired.fn_ptr(&sidecar_api, state.toOpaque(), input.ptr, input.len);
+        acquired.fn_ptr(&sidecar_api, state.toOpaque(), input.ptr, input.len);
 
-        if (code == 0) {
-            if (state.overflowed) {
-                self.sendError(req_id, .frame_too_large, "plugin output exceeded max_frame_size") catch {};
-                return;
-            }
-            const hdr: protocol.Header = .{
-                .op = .called,
-                .req_id = req_id,
-                .length = @intCast(state.outPayloadLen()),
-            };
-            hdr.encode(state.out_buf.items[0..protocol.header_len]);
-            self.sendRawFrame(state.out_buf.items) catch {};
-        } else {
-            const payload_len: u32 = @intCast(2 + state.errMsgLen());
-            const hdr: protocol.Header = .{
-                .op = .@"error",
-                .req_id = req_id,
-                .length = payload_len,
-            };
-            hdr.encode(state.err_buf.items[0..protocol.header_len]);
-            std.mem.writeInt(u16, state.err_buf.items[protocol.header_len..][0..2], code, .little);
-            self.sendRawFrame(state.err_buf.items) catch {};
+        if (state.overflowed) {
+            self.sendError(req_id, .frame_too_large, "plugin output exceeded max_frame_size") catch {};
+            return;
         }
+        const hdr: protocol.Header = .{
+            .op = .called,
+            .req_id = req_id,
+            .length = @intCast(state.outPayloadLen()),
+        };
+        hdr.encode(state.out_buf.items[0..protocol.header_len]);
+        self.sendRawFrame(state.out_buf.items) catch {};
     }
 
     fn sendFrame(self: *Server, op: protocol.Op, req_id: u32, payload: []const u8) !void {

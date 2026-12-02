@@ -109,13 +109,9 @@ Opcode `0x0A` (`CANCEL`) is reserved for cooperative cancellation of an in-fligh
 
 ## 5. Error Codes (`ERROR.code: u16le`)
 
-| Range | Owner |
-|---|---|
-| `0x0000` | Success (only used as C ABI return value, never sent in `ERROR` frame) |
-| `0x0001` – `0x0FFF` | Sidecar framework errors |
-| `0x1000` – `0xFFFF` | Recommended range for plugin-defined error codes |
-
-Framework error codes:
+`ERROR` frames represent **sidecar framework errors only**. Application-level
+errors inside plugin calls are encoded by the plugin and its MoonBit caller in
+the `CALLED` byte payload.
 
 | Code | Name | Meaning |
 |---|---|---|
@@ -123,7 +119,7 @@ Framework error codes:
 | `0x0002` | `LIB_LOAD_FAILED` | Failed to open shared library or `sidecar_lib_init` returned non-zero |
 | `0x0003` | `INVALID_LIB_ID` | Unknown or already unloaded `lib_id` |
 | `0x0004` | `LIB_BUSY` | Library cannot be unloaded because it is busy |
-| `0x0005` | `SYMBOL_NOT_FOUND` | Symbol not found in library |
+| `0x0005` | `SYMBOL_NOT_FOUND` | Symbol not found in library (message carries the symbol name) |
 | `0x0006` | `INVALID_FUNC_ID` | Unknown or invalidated `func_id` |
 | `0x0007` | `FRAME_TOO_LARGE` | Payload or output exceeds `max_frame_size` or server ran out of memory |
 | `0x0008` | `CANCELLED` | Request was cancelled |
@@ -136,7 +132,7 @@ Framework error codes:
 Shared libraries loaded via `LOAD` export callable entrypoints with signature:
 
 ```c
-uint16_t my_func(
+void my_func(
     const sidecar_api_t *api,
     sidecar_ctx_t *ctx,
     const uint8_t *input,
@@ -146,11 +142,11 @@ uint16_t my_func(
 
 - **Memory ownership**:
   - `input` is read-only and valid for the duration of the call (16-byte aligned).
-  - Output and error bytes are written through `api->write_out`, `api->reserve_out`/`api->commit_out`, or `api->write_err`. The underlying buffers are owned and reclaimed by the Zig sidecar after the call returns—**no `free` callback is required**, avoiding cross-DLL heap mismatches (especially on Windows).
+  - Output bytes are written through `api->write` or zero-copy `api->reserve`/`api->commit` (with `api->reset` to discard partial output before writing an alternative payload). The underlying buffer is owned and reclaimed by the Zig sidecar after the call returns—**no `free` callback is required**, avoiding cross-DLL heap mismatches (especially on Windows).
   - Plugins manage any internal temporary allocations using their own stack/heap.
-- **Return value**:
-  - `0`: Success. Sidecar sends `CALLED` with the bytes written to `out`.
-  - Non-zero `uint16_t`: Failure. Sidecar discards `out` and sends `ERROR` with `code = return_value` and UTF-8 diagnostic bytes written to `err`.
+- **Error handling**:
+  - Business/application errors are encoded in user space inside the output bytes written via `api` (for example, a leading status byte + structured fields like `errno`).
+  - If output exceeds `max_frame_size` (and is not cleared with `api->reset`), the sidecar automatically replies with `ERROR(FRAME_TOO_LARGE)`.
 - **Optional library lifecycle hooks**:
   - `int32_t sidecar_lib_init(void)`: If exported, called once during `LOAD`. Returning non-zero aborts `LOAD` and unloads the library.
   - `void sidecar_lib_deinit(void)`: If exported, called once during `UNLOAD` or on transport close (TCP EOF) after all in-flight calls drain and before `dlclose`/`FreeLibrary`.
