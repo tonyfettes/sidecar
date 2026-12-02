@@ -1,185 +1,152 @@
-# Sidecar RPC Protocol v1 & C ABI Specification
+# Sidecar Protocol v2 & C ABI Specification
 
 ## 1. Overview
 
-`sidecar` provides a cross-platform dynamic-library RPC bridge between a MoonBit client (supporting `wasm` and `native` targets via `moonbitlang/async`) and a lightweight native server implemented in C11 (cross-compiled via `zig cc`).
+`sidecar` provides a cross-platform, **process-isolated** dynamic-library message bridge between a MoonBit client (supporting `wasm` and `native` targets via `moonbitlang/core/async`) and a minimal single-threaded native host (`sidecar-server`, written in C11 and cross-compiled via `zig cc`).
 
-Downstream library authors compile a small native shared library (`.dylib` / `.so` / `.dll`) exporting a single `moonbit_sidecar_plugin` descriptor conforming to `include/moonbit_sidecar.h`, and MoonBit code loads and calls its registered functions over a multiplexed binary RPC channel.
+Each plugin runs in its **own dedicated `sidecar-server` OS process**, providing full memory isolation, fault isolation, and clean resource teardown on exit. Downstream library authors compile a native shared library (`.dylib` / `.so` / `.dll`) exporting a single `moonbit_sidecar_plugin` descriptor conforming to `include/moonbit_sidecar.h`, and exchange arbitrary length-prefixed binary messages (`DATA` frames) with MoonBit over loopback TCP.
 
 ---
 
-## 2. Transport & Handshake
+## 2. Transport & Lifecycle
 
 ### 2.1 Loopback TCP with One-Time Auth Token
 
-To keep `stdin`/`stdout`/`stderr` completely free (preventing `printf` in loaded C libraries from corrupting the binary framing, and allowing inherited TTY file descriptors when desired), client and server communicate over **loopback TCP (`127.0.0.1`)**:
+To keep `stdin`/`stdout`/`stderr` completely free (preventing `printf` in loaded C libraries from corrupting binary framing, and allowing inherited TTY file descriptors when desired), client and server communicate over **loopback TCP (`127.0.0.1`)**:
 
 1. **Client binds** a TCP listener on `127.0.0.1:0` (OS assigns an ephemeral port `P`).
-2. **Client generates** a cryptographically or pseudo-randomly generated 32-byte one-time authentication token `T` (hex-encoded as 64 lowercase ASCII characters).
-3. **Client spawns** the sidecar executable with:
-   - Command-line argument: `--port <P>`
-   - Environment variable: `SIDECAR_TOKEN=<64-hex-chars>` (passing via env avoids exposing the token in process argument listings; `--token <hex>` is also accepted as a fallback for manual debugging).
-4. **Server connects** to `127.0.0.1:<P>`, enables `TCP_NODELAY`, and immediately sends a `HELLO` frame (`req_id = 0`) containing the raw 32-byte token and server metadata.
-5. **Client accepts** a single connection, immediately closes the listener socket, reads the first frame, verifies that it is a valid `HELLO` frame matching `T`, and enters the multiplexed RPC session. If token validation fails, the client closes the connection and terminates the sidecar process.
-
-If the TCP connection drops (EOF or reset), the sidecar immediately initiates clean shutdown (invoking each loaded plugin's `deinit` hook) and exits to avoid orphan processes.
+2. **Client generates** a 32-byte one-time authentication token `T` (hex-encoded as 64 lowercase ASCII characters).
+3. **Client spawns** `sidecar-server` with no command-line arguments and environment variables:
+   - `SIDECAR_PORT=<P>`
+   - `SIDECAR_TOKEN=<64-hex-chars>`
+   - `SIDECAR_MAX_FRAME_SIZE=<N>` *(optional, default `16 MiB`)*
+   The server reads and immediately unsets these three variables before entering the plugin so they do not leak into plugin code or child processes.
+4. **Server connects** to `127.0.0.1:<P>`, enables `TCP_NODELAY` and non-blocking I/O, and immediately sends a `HELLO` frame containing the raw 32-byte token and host platform metadata (`ServerInfo`).
+5. **Client accepts** a single connection, closes the listener socket, verifies `HELLO` (token and `abi_version`), and sends **exactly one `LOAD` frame** containing the UTF-8 path to the plugin shared library.
+6. **Server opens** the shared library (`dlopen(..., RTLD_NOW | RTLD_LOCAL)` / `LoadLibraryExW`), validates `moonbit_sidecar_plugin`, and either:
+   - sends `ERROR(LOAD_FAILED, ...)` and exits on failure, or
+   - sends `LOADED` (empty payload) and enters `plugin->main(api, ctx)` on the OS main thread.
+7. **Data Phase**: Client and plugin exchange full-duplex `DATA` frames (`Sidecar::send`/`recv` in MoonBit; `api->send`/`recv` in C).
+8. **Teardown**:
+   - **Client-initiated**: Client closes the TCP connection (`FIN`); `api->recv()` returns `MOONBIT_SIDECAR_EOF`; plugin cleans up and returns its exit code from `main`.
+   - **Plugin-initiated**: Plugin returns `exit_code` from `main`; server flushes pending writes (`shutdown(SHUT_WR)`), closes the socket, unloads the handle, and exits with `exit_code`; client `Sidecar::recv()` observes `None` (EOF) and `Sidecar::wait()` returns `exit_code`.
 
 ---
 
 ## 3. Binary Frame Format
 
-Every message in both directions is a framed binary packet with a **12-byte little-endian header**:
+Every message in both directions is a framed binary packet with an **8-byte little-endian header**:
 
 ```text
- 0      1      2        4            8             12
-+------+------+--------+------------+-------------+--------------------+
-| ver  |  op  | flags  |   req_id   |   length    | payload (length B) |
-+------+------+--------+------------+-------------+--------------------+
-  u8     u8     u16le      u32le         u32le          [length]u8
+ 0      1      2        4             8
++------+------+--------+-------------+--------------------+
+| ver  |  op  | flags  |   length    | payload (length B) |
++------+------+--------+-------------+--------------------+
+  u8     u8     u16le      u32le          [length]u8
 ```
 
 | Field | Type | Description |
 |---|---|---|
-| `version` | `u8` | Protocol version. Must be `1`. |
+| `version` | `u8` | Protocol version. Must be `2`. |
 | `op` | `u8` | Operation code (see §4). |
-| `flags` | `u16le` | Reserved bitflags. Must be `0` in v1. |
-| `req_id` | `u32le` | Request correlation ID. `0` for `HELLO`; non-zero client-assigned ID unique among all currently in-flight requests. Responses echo the same `req_id`. |
+| `flags` | `u16le` | Reserved bitflags. Must be `0` in v2. |
 | `length` | `u32le` | Byte length of `payload`. Must not exceed `max_frame_size` (default `16 MiB` = `16,777,216` bytes). |
-| `payload` | `[length]u8` | Operation-specific payload bytes. |
-
-> **Alignment note**: For `CALL`, the payload begins with `func_id:u32le` (4 bytes). Because `12 + 4 = 16`, the `input` slice inside a contiguous frame buffer starts at a 16-byte aligned offset (`max_align_t`).
+| `payload` | `[length]u8` | Operation-specific payload bytes. Delivered 16-byte aligned (`max_align_t`) to plugins when `length > 0`. |
 
 ---
 
 ## 4. Operations
 
-| Op | Code | Direction | `req_id` | Payload |
+| Op | Code | Direction | Phase | Payload |
 |---|---|---|---|---|
-| `HELLO` | `0x01` | server → client | `0` | Handshake & platform metadata (see §4.1) |
-| `LOAD` | `0x02` | client → server | non-zero | UTF-8 path to dynamic library |
-| `LOADED` | `0x03` | server → client | echo | `lib_id:u32le` |
-| `UNLOAD` | `0x04` | client → server | non-zero | `lib_id:u32le` |
-| `UNLOADED` | `0x05` | server → client | echo | Empty |
-| `FIND` | `0x06` | client → server | non-zero | `lib_id:u32le` + UTF-8 symbol name |
-| `FOUND` | `0x07` | server → client | echo | `func_id:u32le` |
-| `CALL` | `0x08` | client → server | non-zero | `func_id:u32le` + input bytes (may be empty) |
-| `CALLED` | `0x09` | server → client | echo | Output bytes (may be empty) |
-| `CANCEL` | `0x0A` | client → server | non-zero | `target_req_id:u32le` *(reserved in v1)* |
-| `ERROR` | `0xFF` | server → client | echo | `code:u16le` + UTF-8 diagnostic message |
+| `HELLO` | `0x01` | server → client | Handshake | Handshake & platform metadata (see §4.1) |
+| `LOAD` | `0x02` | client → server | Handshake (once) | UTF-8 path to dynamic library |
+| `LOADED` | `0x03` | server → client | Handshake | Empty |
+| `DATA` | `0x04` | bidirectional | Data phase | Arbitrary application bytes (may be empty) |
+| `ERROR` | `0xFF` | server → client | Any phase | `code:u16le` + UTF-8 diagnostic message |
 
 ### 4.1 `HELLO` Payload Layout
 
 All multi-byte integers are little-endian:
 
 ```text
-token:          [32]u8   // Raw 32-byte auth token
-abi_version:    u32le    // C plugin ABI version (1)
-max_frame_size: u32le    // Maximum payload size accepted by server (default 16 MiB)
-os_len:         u16le    // Byte length of os string
+token:          [32]u8           // Raw 32-byte auth token
+abi_version:    u32le            // C plugin ABI version (2)
+max_frame_size: u32le            // Maximum payload size accepted by server (default 16 MiB)
+os_len:         u16le            // Byte length of os string
 os:             [os_len]u8       // e.g. "macos", "linux", "windows"
-arch_len:       u16le    // Byte length of arch string
+arch_len:       u16le            // Byte length of arch string
 arch:           [arch_len]u8     // e.g. "aarch64", "x86_64"
-lib_ext_len:    u16le    // Byte length of shared library extension
+lib_ext_len:    u16le            // Byte length of shared library extension
 lib_ext:        [lib_ext_len]u8  // e.g. "dylib", "so", "dll"
 ```
-
-### 4.2 Concurrency & Multiplexing
-
-- Multiple requests (especially `CALL`) may be in flight concurrently with distinct `req_id` values.
-- Server dispatches `CALL` requests on worker threads so blocking calls (e.g., `poll`-style event waits) do not stall other concurrent `CALL`, `LOAD`, `FIND`, `UNLOAD`, or `CLOSE` operations.
-- Responses may arrive out of order; the client correlates responses strictly by `req_id`.
-- On `UNLOAD(lib_id)`:
-  1. The library is marked unloading and all `func_id` handles belonging to it are immediately invalidated for new `FIND`/`CALL` requests.
-  2. The server waits until all in-flight `CALL` invocations into that library complete.
-  3. If the plugin descriptor provided a `deinit` hook, it is invoked once.
-  4. The shared library handle is closed (`dlclose` / `FreeLibrary`), and `UNLOADED` is sent.
-- **Session Teardown (Transport Close / TCP EOF)**:
-  There is no separate application-level `CLOSE` frame; closing the underlying TCP connection (normal `sidecar.close()` or client exit/crash) is the single teardown trigger:
-  1. Client closes the TCP connection (sending TCP FIN) and waits for the sidecar process to exit (falling back to termination signal only on timeout).
-  2. Server observes TCP EOF, stops reading new requests, sets its closing/cancellation flag, waits for in-flight worker calls to finish, invokes each loaded plugin's `deinit` hook and closes all remaining loaded libraries, and exits with status `0`.
-  3. Process exit serves as the synchronization barrier guaranteeing that all library `deinit` hooks have completed before the client's task group returns.
-
-### 4.3 `CANCEL` (Reserved in v1)
-
-Opcode `0x0A` (`CANCEL`) is reserved for cooperative cancellation of an in-flight request (`target_req_id:u32le`). In v1:
-- `moonbit_sidecar_api_t` already exposes `is_cancelled(ctx)` so plugin authors can write forward-compatible cancellation checks (it returns `true` when the server is shutting down on EOF).
-- Sending `CANCEL` in v1 returns `ERROR(UNSUPPORTED)`.
 
 ---
 
 ## 5. Error Codes (`ERROR.code: u16le`)
 
-`ERROR` frames represent **sidecar framework errors only**. Application-level
-errors inside plugin calls are encoded by the plugin and its MoonBit caller in
-the `CALLED` byte payload.
+`ERROR` frames represent **sidecar framework errors only**. Application-level errors, RPC multiplexing (`req_id`), streaming, and cancellation conventions are encoded inside `DATA` payloads by the plugin and its MoonBit caller.
 
 | Code | Name | Meaning |
 |---|---|---|
-| `0x0001` | `INVALID_FRAME` | Unsupported protocol version, unknown opcode, or malformed payload |
-| `0x0002` | `LIB_LOAD_FAILED` | Failed to open shared library, validate `moonbit_sidecar_plugin`, or `init` returned non-zero |
-| `0x0003` | `INVALID_LIB_ID` | Unknown or already unloaded `lib_id` |
-| `0x0004` | `LIB_BUSY` | Library cannot be unloaded because it is busy |
-| `0x0005` | `SYMBOL_NOT_FOUND` | Function name not found in plugin's export table (message carries the symbol name) |
-| `0x0006` | `INVALID_FUNC_ID` | Unknown or invalidated `func_id` |
-| `0x0007` | `FRAME_TOO_LARGE` | Payload or output exceeds `max_frame_size` or server ran out of memory |
-| `0x0008` | `CANCELLED` | Request was cancelled |
-| `0x0009` | `UNSUPPORTED` | Reserved / unimplemented operation in this server version |
+| `0x0001` | `INVALID_FRAME` | Unsupported protocol version, unexpected opcode, or malformed frame |
+| `0x0002` | `LOAD_FAILED` | Failed to open shared library or validate `moonbit_sidecar_plugin` |
+| `0x0003` | `FRAME_TOO_LARGE` | Frame exceeds `max_frame_size` or server ran out of memory |
 
 ---
 
 ## 6. Plugin C ABI (`include/moonbit_sidecar.h`)
 
-Shared libraries loaded via `LOAD` expose **a single required exported symbol** `moonbit_sidecar_plugin` returning a pointer to a static `moonbit_sidecar_plugin_t` descriptor. All handler functions and lifecycle hooks can remain `static`, preventing symbol collisions with libc or other loaded plugins:
+Shared libraries loaded via `LOAD` expose **a single required exported symbol** `moonbit_sidecar_plugin` returning a pointer to a static `moonbit_sidecar_plugin_t` descriptor:
 
 ```c
-static void my_func(
+#include "moonbit_sidecar.h"
+
+static int32_t my_main(
     const moonbit_sidecar_api_t *api,
-    moonbit_sidecar_ctx_t *ctx,
-    const uint8_t *input,
-    size_t input_len
+    moonbit_sidecar_ctx_t *ctx
 ) {
-  ...
+  for (;;) {
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    int rc = api->recv(ctx, &data, &len, -1);
+    if (rc == MOONBIT_SIDECAR_EOF) {
+      return 0;
+    }
+    if (rc != MOONBIT_SIDECAR_OK) {
+      return 1;
+    }
+    if (api->send(ctx, data, len) != MOONBIT_SIDECAR_OK) {
+      return 1;
+    }
+  }
 }
 
-static const moonbit_sidecar_export_t exports[] = {
-  MOONBIT_SIDECAR_FN(my_func),
-};
-
-static const moonbit_sidecar_plugin_t plugin = {
-  .abi_version  = MOONBIT_SIDECAR_ABI_VERSION,
-  .struct_size  = sizeof(moonbit_sidecar_plugin_t),
-  .init         = my_init,    /* optional, NULL if unused */
-  .deinit       = my_deinit,  /* optional, NULL if unused */
-  .exports      = exports,
-  .export_count = sizeof(exports) / sizeof(exports[0]),
+static const moonbit_sidecar_plugin_t g_plugin = {
+  .abi_version = MOONBIT_SIDECAR_ABI_VERSION,
+  .struct_size = sizeof(moonbit_sidecar_plugin_t),
+  .main        = my_main,
 };
 
 MOONBIT_SIDECAR_EXPORT const moonbit_sidecar_plugin_t *
 moonbit_sidecar_plugin(void) {
-  return &plugin;
+  return &g_plugin;
 }
 ```
 
-- **Load-time validation & isolation**:
-  - On POSIX, shared libraries are opened with `RTLD_NOW | RTLD_LOCAL` so missing dependencies fail immediately during `LOAD` and plugin symbols do not leak into the global namespace.
-  - During `LOAD`, the server resolves `moonbit_sidecar_plugin`, validates `abi_version == MOONBIT_SIDECAR_ABI_VERSION`, `struct_size >= sizeof(moonbit_sidecar_plugin_t)`, and every `exports[]` entry (non-empty unique names, non-NULL function pointers), then runs `init` if non-NULL.
-  - `FIND` looks up names strictly in the validated `exports[]` table rather than calling `dlsym`.
+- **Single-threaded & lock-free host**:
+  - `sidecar-server` uses no `pthread` or internal locks and runs `plugin->main` directly on the OS main thread (making GUI event loops such as macOS AppKit/Win32 and single-threaded `poll`/`epoll`/`kqueue` loops first-class).
+  - `api->recv` and `api->send` are not thread-safe; if a plugin spawns its own worker threads, it synchronizes access to `api` itself.
+- **Non-blocking & event-loop integration**:
+  - `api->recv(ctx, &data, &len, timeout_ms)` supports blocking (`< 0`), non-blocking (`0`), and bounded timeout (`> 0`) waits while preserving partial-frame read progress.
+  - `api->socket` exposes the underlying OS socket handle (`int` on POSIX, `SOCKET` on Windows) strictly for readiness waiting (`poll` / `epoll` / `kqueue` / `WSAEventSelect`). Because the host never over-reads past the current frame boundary, draining `api->recv(..., 0)` until `MOONBIT_SIDECAR_WOULD_BLOCK` whenever `api->socket` becomes readable is exact and race-free. Never call raw `read`/`write`/`close` on `api->socket`.
 - **Memory ownership**:
-  - `input` is read-only and valid for the duration of the call (16-byte aligned).
-  - Output bytes are written through `api->write` or zero-copy `api->reserve`/`api->commit` (with `api->reset` to discard partial output before writing an alternative payload). The underlying buffer is owned and reclaimed by the sidecar server after the call returns—**no `free` callback is required**, avoiding cross-DLL heap mismatches (especially on Windows).
-  - Plugins manage any internal temporary allocations using their own stack/heap.
-- **Error handling**:
-  - Business/application errors are encoded in user space inside the output bytes written via `api` (for example, a leading status byte + structured fields like `errno`).
-  - If output exceeds `max_frame_size` (and is not cleared with `api->reset`), the sidecar automatically replies with `ERROR(FRAME_TOO_LARGE)`.
-- **Optional library lifecycle hooks**:
-  - `int32_t (*init)(void)`: If non-NULL in `moonbit_sidecar_plugin_t`, called once during `LOAD`. Returning non-zero aborts `LOAD` and unloads the library.
-  - `void (*deinit)(void)`: If non-NULL in `moonbit_sidecar_plugin_t`, called once during `UNLOAD` or on transport close (TCP EOF) after all in-flight calls drain and before `dlclose`/`FreeLibrary`.
-- **Thread safety**:
-  - Because `CALL` requests run concurrently on worker threads, plugins that share mutable global state across calls must synchronize access internally.
+  - Payload pointers returned by `api->recv` are owned by the host, 16-byte aligned (when `len > 0`), and valid until the next `api->recv` call or until `main` returns.
+  - `api->send` writes the frame synchronously without taking ownership of `data`.
 
 ---
 
-## 7. Multi-Platform Embedding & Content-Addressed Caching
+## 7. Multi-Platform Embedding & MoonBit `Plugin` Trait
 
 `tonyfettes/sidecar` embeds stripped, gzip-compressed `sidecar-server` binaries for 5 platforms (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`) in `embedded_server.generated.mbt`.
 
@@ -188,13 +155,25 @@ moonbit_sidecar_plugin(void) {
 1. `SIDECAR_SERVER` environment variable (escape hatch for local builds or custom platforms)
 2. Embedded `sidecar-server` for the host platform, decompressed on first use into `<cache_root>/sidecar-server/<sha256[:16]>/sidecar-server[.exe]` (override cache location with `SIDECAR_CACHE_DIR`)
 
-### 7.2 Loading Embedded Plugins from Bytes
+### 7.2 Implementing `Plugin`
 
-Downstream MoonBit libraries can embed their platform-specific shared libraries (optionally gzip-compressed) as plain `Bytes`, select the right bytes using `sidecar.info().os` and `sidecar.info().arch`, and load directly via `Sidecar::load_bytes`:
+Downstream MoonBit libraries implement the open `Plugin` trait, receiving the server's authoritative `ServerInfo` (`os`, `arch`, `lib_ext`) and returning the raw shared-library `Bytes` for that platform:
 
 ```moonbit
-let lib = sidecar.load_bytes(plugin_gz_bytes[:], gzip=true)
+struct MyPlugin {}
+
+impl @sidecar.Plugin for MyPlugin with fn emit(_, info) {
+  match (info.os, info.arch) {
+    ("macos", "aarch64") => @gzip.decompress(macos_arm64_gz[:])
+    ("linux", "x86_64") => @gzip.decompress(linux_x64_gz[:])
+    _ => raise @sidecar.UnsupportedPlatform(platform="\{info.os}-\{info.arch}")
+  }
+}
+
+let sc = @sidecar.spawn(group, MyPlugin::{})
+defer sc.close()
+sc.send(b"hello"[:])
+let reply = sc.recv()
 ```
 
-`load_bytes` computes the SHA-256 cache key internally, appends the server's native extension (`dylib` / `so` / `dll`), decompresses on cache miss, and reuses the cached file on subsequent runs.
-
+The emitted bytes are content-addressed by SHA-256 and cached under `<cache_root>/libs/<sha256[:16]>/<sha256[:16]>.<lib_ext>`. For local development or testing against an existing shared library on disk, use `spawn_path` / `open_path`.

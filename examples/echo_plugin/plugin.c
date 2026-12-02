@@ -1,136 +1,176 @@
 #include "moonbit_sidecar.h"
 
-#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
-#if defined(_WIN32)
-#include <windows.h>
-static void sleep_ms(uint32_t ms) { Sleep(ms); }
-#else
-#include <time.h>
-static void sleep_ms(uint32_t ms) {
-  struct timespec ts;
-  ts.tv_sec = ms / 1000;
-  ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-  nanosleep(&ts, NULL);
-}
-#endif
+/*
+ * Example v2 sidecar plugin demonstrating the minimal recv/send message API:
+ *
+ * Message format (user-defined on top of DATA frames):
+ *   - Empty frame: echoes an empty frame back.
+ *   - [0x01, ...payload]: echo payload back.
+ *   - [0x02, a:u32le, b:u32le]: replies [0x00, (a+b):u32le], or [0x01, msg] on bad length.
+ *   - [0x03, count:u32le]: streams `count` separate frames ("tick-0", "tick-1", ...).
+ *   - [0x04, timeout_ms:u32le]: calls api->recv(..., timeout_ms); replies "would-block"
+ *     on timeout, or echoes the next message if one arrives in time.
+ *   - [0x05, exit_code:i32le]: replies "bye" and returns `exit_code` from main.
+ *   - [0x06]: verifies api->socket is exposed and replies "socket-ok".
+ */
 
-static atomic_int g_init_count = 0;
-
-static int32_t plugin_init(void) {
-  atomic_fetch_add(&g_init_count, 1);
-  return 0;
-}
-
-static void plugin_deinit(void) {
-  atomic_fetch_sub(&g_init_count, 1);
+static uint32_t read_u32le(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
 }
 
-/* Echoes input bytes back using api->write. */
-static void echo(
+static void write_u32le(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+  p[2] = (uint8_t)((v >> 16) & 0xFFu);
+  p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static size_t format_tick(char *buf, uint32_t idx) {
+  const char prefix[] = "tick-";
+  size_t pos = sizeof(prefix) - 1;
+  memcpy(buf, prefix, pos);
+  char tmp[16];
+  size_t n = 0;
+  do {
+    tmp[n++] = (char)('0' + (idx % 10u));
+    idx /= 10u;
+  } while (idx != 0);
+  while (n > 0) {
+    buf[pos++] = tmp[--n];
+  }
+  return pos;
+}
+
+static int32_t plugin_main(
     const moonbit_sidecar_api_t *api,
-    moonbit_sidecar_ctx_t *ctx,
-    const uint8_t *input,
-    size_t input_len
+    moonbit_sidecar_ctx_t *ctx
 ) {
-  if (input_len > 0) {
-    api->write(ctx, input, input_len);
-  }
-}
-
-/* Adds two little-endian u32 integers using reserve/commit (zero-copy).
- * User-space framing: 0x00 + u32le sum on success, 0x01 + UTF-8 message on error. */
-static void add_u32(
-    const moonbit_sidecar_api_t *api,
-    moonbit_sidecar_ctx_t *ctx,
-    const uint8_t *input,
-    size_t input_len
-) {
-  if (input_len != 8) {
-    uint8_t err_tag = 0x01;
-    const char *msg = "add_u32 expects 8 bytes";
-    api->write(ctx, &err_tag, 1);
-    api->write(ctx, (const uint8_t *)msg, strlen(msg));
-    return;
-  }
-  uint32_t a = 0, b = 0;
-  memcpy(&a, input, 4);
-  memcpy(&b, input + 4, 4);
-  uint32_t sum = a + b;
-
-  uint8_t *dst = api->reserve(ctx, 5);
-  if (dst == NULL) {
-    return;
-  }
-  dst[0] = 0x00;
-  memcpy(dst + 1, &sum, 4);
-  api->commit(ctx, 5);
-}
-
-/* Sleeps for `delay_ms` (first 4 bytes u32le) and echoes the remaining bytes.
- * Used to verify concurrent out-of-order CALL execution. */
-static void slow_echo(
-    const moonbit_sidecar_api_t *api,
-    moonbit_sidecar_ctx_t *ctx,
-    const uint8_t *input,
-    size_t input_len
-) {
-  if (input_len < 4) {
-    return;
-  }
-  uint32_t delay_ms = 0;
-  memcpy(&delay_ms, input, 4);
-  uint32_t elapsed = 0;
-  while (elapsed < delay_ms) {
-    if (api->is_cancelled(ctx)) {
-      return;
+  for (;;) {
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    int rc = api->recv(ctx, &data, &len, -1);
+    if (rc == MOONBIT_SIDECAR_EOF) {
+      return 0;
     }
-    uint32_t step = (delay_ms - elapsed > 10) ? 10 : (delay_ms - elapsed);
-    sleep_ms(step);
-    elapsed += step;
-  }
-  if (input_len > 4) {
-    api->write(ctx, input + 4, input_len - 4);
+    if (rc != MOONBIT_SIDECAR_OK) {
+      return 1;
+    }
+
+    if (len == 0) {
+      if (api->send(ctx, NULL, 0) != MOONBIT_SIDECAR_OK) {
+        return 1;
+      }
+      continue;
+    }
+
+    uint8_t tag = data[0];
+    const uint8_t *body = data + 1;
+    size_t body_len = len - 1;
+
+    switch (tag) {
+      case 0x01: { /* echo */
+        if (api->send(ctx, body, body_len) != MOONBIT_SIDECAR_OK) {
+          return 1;
+        }
+        break;
+      }
+
+      case 0x02: { /* add_u32 */
+        if (body_len != 8) {
+          const char *msg = "add_u32 expects 8 bytes";
+          uint8_t out[64];
+          size_t mlen = strlen(msg);
+          out[0] = 0x01;
+          memcpy(out + 1, msg, mlen);
+          if (api->send(ctx, out, 1 + mlen) != MOONBIT_SIDECAR_OK) {
+            return 1;
+          }
+          break;
+        }
+        uint32_t sum = read_u32le(body) + read_u32le(body + 4);
+        uint8_t out[5];
+        out[0] = 0x00;
+        write_u32le(out + 1, sum);
+        if (api->send(ctx, out, sizeof(out)) != MOONBIT_SIDECAR_OK) {
+          return 1;
+        }
+        break;
+      }
+
+      case 0x03: { /* stream N frames */
+        if (body_len != 4) {
+          return 1;
+        }
+        uint32_t count = read_u32le(body);
+        for (uint32_t i = 0; i < count; i++) {
+          char buf[32];
+          size_t n = format_tick(buf, i);
+          if (api->send(ctx, (const uint8_t *)buf, n) != MOONBIT_SIDECAR_OK) {
+            return 1;
+          }
+        }
+        break;
+      }
+
+      case 0x04: { /* timeout_probe */
+        if (body_len != 4) {
+          return 1;
+        }
+        int32_t timeout_ms = (int32_t)read_u32le(body);
+        const uint8_t *next_data = NULL;
+        size_t next_len = 0;
+        int trc = api->recv(ctx, &next_data, &next_len, timeout_ms);
+        if (trc == MOONBIT_SIDECAR_WOULD_BLOCK) {
+          const char *msg = "would-block";
+          if (api->send(ctx, (const uint8_t *)msg, strlen(msg)) != MOONBIT_SIDECAR_OK) {
+            return 1;
+          }
+        } else if (trc == MOONBIT_SIDECAR_OK) {
+          if (api->send(ctx, next_data, next_len) != MOONBIT_SIDECAR_OK) {
+            return 1;
+          }
+        } else if (trc == MOONBIT_SIDECAR_EOF) {
+          return 0;
+        } else {
+          return 1;
+        }
+        break;
+      }
+
+      case 0x05: { /* exit_with_code */
+        int32_t code = body_len == 4 ? (int32_t)read_u32le(body) : 0;
+        const char *bye = "bye";
+        api->send(ctx, (const uint8_t *)bye, strlen(bye));
+        return code;
+      }
+
+      case 0x06: { /* check_socket */
+        const char *msg = (api->socket != -1) ? "socket-ok" : "socket-invalid";
+        if (api->send(ctx, (const uint8_t *)msg, strlen(msg)) != MOONBIT_SIDECAR_OK) {
+          return 1;
+        }
+        break;
+      }
+
+      default: {
+        const char *msg = "unknown-tag";
+        if (api->send(ctx, (const uint8_t *)msg, strlen(msg)) != MOONBIT_SIDECAR_OK) {
+          return 1;
+        }
+        break;
+      }
+    }
   }
 }
-
-/* Demonstrates writing partial output, hitting a user-space error, calling
- * api->reset(ctx), and emitting a user-defined error payload (0x01 + msg). */
-static void partial_then_reset(
-    const moonbit_sidecar_api_t *api,
-    moonbit_sidecar_ctx_t *ctx,
-    const uint8_t *input,
-    size_t input_len
-) {
-  const char *garbage = "partial-uncommitted-data";
-  api->write(ctx, (const uint8_t *)garbage, strlen(garbage));
-  api->reset(ctx);
-
-  uint8_t err_tag = 0x01;
-  const char *prefix = "user error: ";
-  api->write(ctx, &err_tag, 1);
-  api->write(ctx, (const uint8_t *)prefix, strlen(prefix));
-  if (input_len > 0) {
-    api->write(ctx, input, input_len);
-  }
-}
-
-static const moonbit_sidecar_export_t g_exports[] = {
-  MOONBIT_SIDECAR_FN(echo),
-  MOONBIT_SIDECAR_FN(add_u32),
-  MOONBIT_SIDECAR_FN(slow_echo),
-  MOONBIT_SIDECAR_FN(partial_then_reset),
-};
 
 static const moonbit_sidecar_plugin_t g_plugin = {
   .abi_version = MOONBIT_SIDECAR_ABI_VERSION,
   .struct_size = sizeof(moonbit_sidecar_plugin_t),
-  .init = plugin_init,
-  .deinit = plugin_deinit,
-  .exports = g_exports,
-  .export_count = sizeof(g_exports) / sizeof(g_exports[0]),
+  .main = plugin_main,
 };
 
 MOONBIT_SIDECAR_EXPORT const moonbit_sidecar_plugin_t *

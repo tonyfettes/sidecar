@@ -28,9 +28,7 @@ pub fn build(b: *std.Build) void {
     // Run step for manual testing.
     const run_cmd = b.addRunArtifact(server_exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run the sidecar server");
     run_step.dependOn(&run_cmd.step);
 
@@ -64,14 +62,14 @@ pub fn build(b: *std.Build) void {
             .zig_target = "x86_64-linux-gnu.2.17",
             .filename = "sidecar-server",
             .no_crt = false,
-            .posix_libs = &.{ "-lpthread", "-ldl" },
+            .posix_libs = &.{"-ldl"},
         },
         .{
             .name = "linux-aarch64",
             .zig_target = "aarch64-linux-gnu.2.17",
             .filename = "sidecar-server",
             .no_crt = false,
-            .posix_libs = &.{ "-lpthread", "-ldl" },
+            .posix_libs = &.{"-ldl"},
         },
         .{
             .name = "windows-x86_64",
@@ -169,7 +167,7 @@ fn addServerExecutable(
     const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
-        .strip = (optimize != .Debug),
+        .strip = (optimize != .debug),
         .link_libc = !is_windows,
     });
     mod.addIncludePath(b.path("../include"));
@@ -184,7 +182,6 @@ fn addServerExecutable(
         mod.linkSystemLibrary("kernel32", .{});
         mod.linkSystemLibrary("ws2_32", .{});
     } else if (os_tag == .linux) {
-        mod.linkSystemLibrary("pthread", .{});
         mod.linkSystemLibrary("dl", .{});
     }
     const exe = b.addExecutable(.{
@@ -193,7 +190,7 @@ fn addServerExecutable(
     });
     if (is_windows) {
         exe.entry = .{ .symbol_name = "mainCRTStartup" };
-        exe.subsystem = .Console;
+        exe.subsystem = .console;
     }
     return exe;
 }

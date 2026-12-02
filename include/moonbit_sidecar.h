@@ -1,7 +1,6 @@
 #ifndef MOONBIT_SIDECAR_H
 #define MOONBIT_SIDECAR_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,7 +8,7 @@
 extern "C" {
 #endif
 
-#define MOONBIT_SIDECAR_ABI_VERSION 1u
+#define MOONBIT_SIDECAR_ABI_VERSION 2u
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #define MOONBIT_SIDECAR_EXPORT __declspec(dllexport)
@@ -19,128 +18,129 @@ extern "C" {
 #define MOONBIT_SIDECAR_EXPORT
 #endif
 
-/* Opaque per-call context owned by the sidecar server. */
+/* Opaque session context owned by the sidecar host process. */
 typedef struct moonbit_sidecar_ctx moonbit_sidecar_ctx_t;
 
+/* Status codes returned by moonbit_sidecar_api_t::recv and send. */
+typedef enum moonbit_sidecar_status {
+  MOONBIT_SIDECAR_OK            =  0, /* Success / complete DATA frame received */
+  MOONBIT_SIDECAR_WOULD_BLOCK   =  1, /* recv timed out or no complete frame ready */
+  MOONBIT_SIDECAR_EOF           =  2, /* Client closed the connection cleanly */
+  MOONBIT_SIDECAR_ERR_IO        = -1, /* Socket I/O error or broken connection */
+  MOONBIT_SIDECAR_ERR_TOO_LARGE = -2, /* Frame length exceeds max_frame_size */
+  MOONBIT_SIDECAR_ERR_PROTOCOL  = -3, /* Peer sent an invalid or truncated frame */
+  MOONBIT_SIDECAR_ERR_OOM       = -4, /* Out of memory */
+  MOONBIT_SIDECAR_ERR_INVALID   = -5, /* Invalid argument */
+} moonbit_sidecar_status_t;
+
 /*
- * Host API table passed to every plugin function call.
+ * Host API table passed to `moonbit_sidecar_plugin_t::main`.
  *
- * The output buffer is owned by the sidecar server and reclaimed automatically
- * after the plugin function returns. Plugins do not need to free buffers
- * obtained from this table.
- *
- * Application-level success vs. error encoding is entirely owned by the plugin
- * and its MoonBit caller within the output byte stream.
+ * Single-threaded contract: `recv` and `send` are NOT thread-safe and must be
+ * invoked from a single thread (or synchronized externally by the plugin).
+ * Each sidecar process hosts exactly one plugin in its own isolated address
+ * space.
  */
 typedef struct moonbit_sidecar_api {
-  /* Equals MOONBIT_SIDECAR_ABI_VERSION (1). */
+  /* Equals MOONBIT_SIDECAR_ABI_VERSION (2). */
   uint32_t abi_version;
 
   /* Equals sizeof(moonbit_sidecar_api_t) as compiled into the host server. */
   uint32_t struct_size;
 
-  /*
-   * Append `len` bytes from `data` to the call's output buffer.
-   * Returns 0 on success, non-zero on error (e.g., OOM or max_frame_size exceeded).
-   */
-  int (*write)(moonbit_sidecar_ctx_t *ctx, const uint8_t *data, size_t len);
+  /* Negotiated maximum payload size in bytes for a single DATA frame. */
+  uint32_t max_frame_size;
+
+  /* Reserved for alignment / future use (0). */
+  uint32_t _reserved;
 
   /*
-   * Zero-copy output API (pair with `commit`):
-   * Reserve at least `cap` contiguous writable bytes at the end of the output buffer.
-   * Returns NULL on error (OOM or max_frame_size exceeded).
-   * The returned pointer is invalidated by any subsequent `write`, `reserve`,
-   * `commit`, or `reset` call.
+   * Underlying OS socket handle (`int` fd on POSIX, `SOCKET` on Windows).
+   *
+   * Provided strictly for readiness polling (`poll` / `epoll` / `kqueue` /
+   * `WSAEventSelect`) so single-threaded event-loop plugins can wait on both
+   * sidecar messages and their own event sources simultaneously.
+   *
+   * IMPORTANT: Do NOT call raw `read` / `recv` / `write` / `send` / `close`
+   * directly on this handle; always exchange frames via `api->recv` and
+   * `api->send`. After the handle reports readable, call `api->recv(..., 0)`
+   * in a loop until `MOONBIT_SIDECAR_WOULD_BLOCK` to drain all ready frames.
    */
-  uint8_t *(*reserve)(moonbit_sidecar_ctx_t *ctx, size_t cap);
+  intptr_t socket;
 
   /*
-   * Commit `written_len` bytes previously written into the pointer returned by
-   * `reserve`. `written_len` must be <= the reserved `cap`.
-   * Returns 0 on success, non-zero on invalid length.
+   * Receive the next complete DATA frame from the client.
+   *
+   * - `timeout_ms < 0`: block until a complete frame arrives, EOF, or error.
+   * - `timeout_ms == 0`: non-blocking; advances partial reads and returns
+   *   `MOONBIT_SIDECAR_WOULD_BLOCK` if no complete frame is ready yet.
+   * - `timeout_ms > 0`: wait up to `timeout_ms` milliseconds total for a
+   *   complete frame (preserving any partial read progress on timeout).
+   *
+   * On `MOONBIT_SIDECAR_OK`:
+   * - `*out_data` points to the message payload (always non-NULL; 16-byte
+   *   aligned when `*out_len > 0`).
+   * - `*out_len` receives the byte length (0 <= *out_len <= max_frame_size).
+   * - The buffer is owned by the host and remains valid until the next `recv`
+   *   call or until `main` returns. Plugins must NOT free it.
    */
-  int (*commit)(moonbit_sidecar_ctx_t *ctx, size_t written_len);
+  int (*recv)(
+      moonbit_sidecar_ctx_t *ctx,
+      const uint8_t **out_data,
+      size_t *out_len,
+      int32_t timeout_ms
+  );
 
   /*
-   * Discard all bytes written to the output buffer so far in this call.
-   * Useful when a plugin encounters an error mid-write and wants to emit a
-   * user-defined error payload instead.
+   * Send one complete DATA frame to the client.
+   *
+   * - `len` must be <= `max_frame_size`; otherwise returns
+   *   `MOONBIT_SIDECAR_ERR_TOO_LARGE` without closing the connection.
+   * - `data` may be NULL when `len == 0`.
+   * - Writes the entire frame before returning; does not take ownership of
+   *   `data`.
    */
-  void (*reset)(moonbit_sidecar_ctx_t *ctx);
-
-  /*
-   * Cooperative cancellation check.
-   * Returns true if the call was cancelled or the sidecar server is shutting down.
-   */
-  bool (*is_cancelled)(moonbit_sidecar_ctx_t *ctx);
+  int (*send)(
+      moonbit_sidecar_ctx_t *ctx,
+      const uint8_t *data,
+      size_t len
+  );
 } moonbit_sidecar_api_t;
 
 /*
- * Unified C ABI for plugin functions registered in `moonbit_sidecar_plugin_t`
- * and invoked via CALL.
+ * Plugin main entrypoint invoked on the OS main thread right after `LOADED`
+ * is sent to the client.
  *
- * - `input` is valid for the duration of the call and is 16-byte aligned when
- *   `input_len > 0`.
- * - Write any output (including user-defined error payloads) via `api`.
- * - If `api->write` / `api->reserve` overflows `max_frame_size` (and is not
- *   cleared by `api->reset`), the sidecar reports a framework error frame.
+ * The plugin owns its full lifecycle (initialization, message/event loop, and
+ * cleanup before returning). The returned integer is used as the sidecar
+ * process exit code.
  */
-typedef void (*moonbit_sidecar_fn_t)(
+typedef int32_t (*moonbit_sidecar_main_fn_t)(
     const moonbit_sidecar_api_t *api,
-    moonbit_sidecar_ctx_t *ctx,
-    const uint8_t *input,
-    size_t input_len
+    moonbit_sidecar_ctx_t *ctx
 );
 
-/* Optional plugin-level lifecycle hook signatures. */
-typedef int32_t (*moonbit_sidecar_init_fn_t)(void);
-typedef void (*moonbit_sidecar_deinit_fn_t)(void);
-
 /*
- * Single exported function entry in a plugin's static export table.
- */
-typedef struct moonbit_sidecar_export {
-  /* Non-empty NUL-terminated UTF-8 function name resolved by FIND. */
-  const char *name;
-  /* Non-NULL function pointer conforming to moonbit_sidecar_fn_t. */
-  moonbit_sidecar_fn_t fn;
-} moonbit_sidecar_export_t;
-
-/* Helper macro that stringifies `fn_ident` and type-checks it as moonbit_sidecar_fn_t. */
-#define MOONBIT_SIDECAR_FN(fn_ident) { #fn_ident, (fn_ident) }
-
-/*
- * Plugin descriptor returned by the single required exported entrypoint
+ * Plugin descriptor returned by the single required exported symbol
  * `moonbit_sidecar_plugin`.
  */
 typedef struct moonbit_sidecar_plugin {
-  /* Must equal MOONBIT_SIDECAR_ABI_VERSION (1). */
+  /* Must equal MOONBIT_SIDECAR_ABI_VERSION (2). */
   uint32_t abi_version;
 
   /* Must equal sizeof(moonbit_sidecar_plugin_t). */
   uint32_t struct_size;
 
-  /*
-   * Optional lifecycle hooks (NULL if unused):
-   * - `init` is called once during LOAD; returning non-zero fails LOAD.
-   * - `deinit` is called once during UNLOAD or when the sidecar connection
-   *   closes, after all in-flight calls into the library have finished.
-   */
-  moonbit_sidecar_init_fn_t init;
-  moonbit_sidecar_deinit_fn_t deinit;
-
-  /* Static array of exported functions and its element count. */
-  const moonbit_sidecar_export_t *exports;
-  size_t export_count;
+  /* Required non-NULL plugin main entrypoint. */
+  moonbit_sidecar_main_fn_t main;
 } moonbit_sidecar_plugin_t;
 
 /*
  * Single required exported entrypoint symbol: `moonbit_sidecar_plugin`.
  *
  * Shared libraries loaded via LOAD must export a function named
- * `moonbit_sidecar_plugin` with this signature returning a non-NULL pointer to
- * a `moonbit_sidecar_plugin_t` descriptor that remains valid until UNLOAD.
- * All plugin handler functions and lifecycle hooks may remain `static`.
+ * `moonbit_sidecar_plugin` returning a non-NULL pointer to a static
+ * `moonbit_sidecar_plugin_t` descriptor.
  */
 typedef const moonbit_sidecar_plugin_t *(*moonbit_sidecar_plugin_entry_fn_t)(void);
 

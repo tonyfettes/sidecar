@@ -12,7 +12,7 @@ fn EmbeddedArtifact::new(
   sha256~ : String,
   gzip_bytes~ : Bytes,
 ) -> EmbeddedArtifact {
-  { filename, sha256, gzip_bytes }
+  { filename, sha256, gzip_bytes, }
 }
 
 ///|
@@ -39,12 +39,9 @@ async fn host_platform() -> String {
         _ => "x86_64"
       }
     _ => {
-      let res = @process.run(
-        "uname",
-        ["-m"],
-        stdout=Collect,
-        accepted_exit_code=_ => true,
-      )
+      let res = @process.run("uname", ["-m"], stdout=Collect, accepted_exit_code=_ => {
+        true
+      })
       if res.exit_code != 0 {
         "unknown"
       } else {
@@ -117,13 +114,13 @@ fn short_hash(sha256 : String) -> String {
 }
 
 ///|
-fn rotr32(x : UInt, n : Int) -> UInt {
+fn rotr32(x : UInt32, n : Int32) -> UInt32 {
   (x >> n) | (x << (32 - n))
 }
 
 ///|
 fn sha256_hex(data : BytesView) -> String {
-  let k : FixedArray[UInt] = [
+  let k : FixedArray[UInt32] = [
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U,
     0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
     0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U,

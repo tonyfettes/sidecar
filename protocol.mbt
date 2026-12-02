@@ -1,17 +1,17 @@
 ///|
-const PROTOCOL_VERSION : Byte = b'\x01'
+const PROTOCOL_VERSION : Byte = b'\x02'
 
 ///|
-const ABI_VERSION : UInt = 1U
+const ABI_VERSION : UInt32 = 2U
 
 ///|
-const HEADER_LEN : Int = 12
+const HEADER_LEN : Int32 = 8
 
 ///|
-const TOKEN_LEN : Int = 32
+const TOKEN_LEN : Int32 = 32
 
 ///|
-const DEFAULT_MAX_FRAME_SIZE : UInt = 16U * 1024U * 1024U
+const DEFAULT_MAX_FRAME_SIZE : UInt32 = 16U * 1024U * 1024U
 
 ///|
 #derive(Eq)
@@ -19,13 +19,7 @@ priv enum Op {
   Hello
   Load
   Loaded
-  Unload
-  Unloaded
-  Find
-  Found
-  Call
-  Called
-  Cancel
+  Data
   Error
 }
 
@@ -35,13 +29,7 @@ fn Op::to_byte(self : Op) -> Byte {
     Hello => b'\x01'
     Load => b'\x02'
     Loaded => b'\x03'
-    Unload => b'\x04'
-    Unloaded => b'\x05'
-    Find => b'\x06'
-    Found => b'\x07'
-    Call => b'\x08'
-    Called => b'\x09'
-    Cancel => b'\x0A'
+    Data => b'\x04'
     Error => b'\xFF'
   }
 }
@@ -52,13 +40,7 @@ fn Op::from_byte(b : Byte) -> Op? {
     b'\x01' => Some(Hello)
     b'\x02' => Some(Load)
     b'\x03' => Some(Loaded)
-    b'\x04' => Some(Unload)
-    b'\x05' => Some(Unloaded)
-    b'\x06' => Some(Find)
-    b'\x07' => Some(Found)
-    b'\x08' => Some(Call)
-    b'\x09' => Some(Called)
-    b'\x0A' => Some(Cancel)
+    b'\x04' => Some(Data)
     b'\xFF' => Some(Error)
     _ => None
   }
@@ -70,8 +52,6 @@ fn Op::from_byte(b : Byte) -> Op? {
 pub(all) suberror SidecarError {
   /// Sidecar TCP connection was closed or the server exited unexpectedly.
   ConnectionClosed
-  /// Attempted to use a `Library` handle after `Library::unload()`.
-  LibraryUnloaded
   /// No embedded `sidecar-server` binary is available for `platform`.
   UnsupportedPlatform(platform~ : String)
   /// Handshake one-time authentication token did not match.
@@ -79,27 +59,17 @@ pub(all) suberror SidecarError {
   /// Peer reported an unsupported wire protocol version.
   UnsupportedProtocolVersion(expected~ : Byte, actual~ : Byte)
   /// Peer reported an unsupported C plugin ABI version.
-  UnsupportedAbiVersion(expected~ : UInt, actual~ : UInt)
-  /// Received frame length exceeded the negotiated limit.
-  FrameTooLarge(length~ : UInt, max~ : UInt)
+  UnsupportedAbiVersion(expected~ : UInt32, actual~ : UInt32)
+  /// Frame length exceeded the negotiated limit.
+  FrameTooLarge(length~ : UInt32, max~ : UInt32)
   /// Received an unknown frame opcode byte.
   UnknownOpcode(Byte)
-  /// Frame structure was truncated, corrupted, or unexpected for the request.
+  /// Frame structure was truncated, corrupted, or unexpected for the session state.
   MalformedFrame
-  /// Server failed to open a shared library, validate `moonbit_sidecar_plugin`, or `init` returned non-zero.
+  /// Server failed to open the shared library or validate `moonbit_sidecar_plugin`.
   LoadFailed(String)
-  /// Server could not find the requested symbol in the library.
-  SymbolNotFound(String)
-  /// Referenced library handle does not exist or has already been unloaded.
-  InvalidLibrary
-  /// Referenced function handle does not exist or its library was unloaded.
-  InvalidFunction
-  /// Server rejected the request/output due to frame size limit or OOM.
+  /// Server rejected a frame due to size limit or out of memory.
   OutputLimitExceeded
-  /// Request was cancelled on the server.
-  Cancelled
-  /// Operation is not supported by this server version.
-  UnsupportedOperation
   /// Unrecognized framework error code from a newer server version.
   UnknownServerError(code~ : UInt16, message~ : String)
 }
@@ -109,8 +79,8 @@ pub(all) suberror SidecarError {
 /// handshake.
 #derive(Eq, @debug.Debug)
 pub struct ServerInfo {
-  abi_version : UInt
-  max_frame_size : UInt
+  abi_version : UInt32
+  max_frame_size : UInt32
   os : String
   arch : String
   lib_ext : String
@@ -125,8 +95,7 @@ priv struct HelloPayload {
 ///|
 priv struct FrameHeader {
   op : Op
-  req_id : UInt
-  length : UInt
+  length : UInt32
 }
 
 ///|
@@ -143,7 +112,7 @@ fn write_u16le(buf : @buffer.Buffer, v : UInt16) -> Unit {
 }
 
 ///|
-fn write_u32le(buf : @buffer.Buffer, v : UInt) -> Unit {
+fn write_u32le(buf : @buffer.Buffer, v : UInt32) -> Unit {
   buf.write_byte((v & 0xFFU).to_byte())
   buf.write_byte(((v >> 8) & 0xFFU).to_byte())
   buf.write_byte(((v >> 16) & 0xFFU).to_byte())
@@ -151,45 +120,20 @@ fn write_u32le(buf : @buffer.Buffer, v : UInt) -> Unit {
 }
 
 ///|
-fn encode_frame(
-  op : Op,
-  req_id : UInt,
-  payload : BytesView,
-  flags? : UInt16 = 0,
-) -> Bytes {
+fn encode_frame(op : Op, payload : BytesView, flags~ : UInt16 = 0) -> Bytes {
   let buf = @buffer.Buffer(capacity=HEADER_LEN + payload.length())
   buf.write_byte(PROTOCOL_VERSION)
   buf.write_byte(op.to_byte())
   write_u16le(buf, flags)
-  write_u32le(buf, req_id)
   write_u32le(buf, payload.length().reinterpret_as_uint())
   buf.write_bytesview(payload)
   buf.to_bytes()
 }
 
 ///|
-fn encode_frame_with_u32_prefix(
-  op : Op,
-  req_id : UInt,
-  prefix : UInt,
-  rest : BytesView,
-) -> Bytes {
-  let payload_len = 4 + rest.length()
-  let buf = @buffer.Buffer(capacity=HEADER_LEN + payload_len)
-  buf.write_byte(PROTOCOL_VERSION)
-  buf.write_byte(op.to_byte())
-  write_u16le(buf, 0)
-  write_u32le(buf, req_id)
-  write_u32le(buf, payload_len.reinterpret_as_uint())
-  write_u32le(buf, prefix)
-  buf.write_bytesview(rest)
-  buf.to_bytes()
-}
-
-///|
 fn decode_header(raw : BytesView) -> FrameHeader raise SidecarError {
   match raw {
-    [ver, op_byte, u16le(_), u32le(req_id), u32le(length)] => {
+    [ver, op_byte, u16le(_), u32le(length)] => {
       if ver != PROTOCOL_VERSION {
         raise UnsupportedProtocolVersion(expected=PROTOCOL_VERSION, actual=ver)
       }
@@ -197,7 +141,7 @@ fn decode_header(raw : BytesView) -> FrameHeader raise SidecarError {
         Some(op) => op
         None => raise UnknownOpcode(op_byte)
       }
-      { op, req_id, length }
+      { op, length, }
     }
     _ => raise MalformedFrame
   }
@@ -230,7 +174,7 @@ fn decode_hello(payload : BytesView) -> HelloPayload raise SidecarError {
       let (os, rest) = read_len_prefixed_utf8(rest)
       let (arch, rest) = read_len_prefixed_utf8(rest)
       let (lib_ext, _) = read_len_prefixed_utf8(rest)
-      { token, info: { abi_version, max_frame_size, os, arch, lib_ext } }
+      { token, info: { abi_version, max_frame_size, os, arch, lib_ext, }, }
     }
     _ => raise MalformedFrame
   }
@@ -244,12 +188,7 @@ fn decode_error(payload : BytesView) -> SidecarError {
       match code {
         0x0001U => MalformedFrame
         0x0002U => LoadFailed(message)
-        0x0003U => InvalidLibrary
-        0x0005U => SymbolNotFound(message)
-        0x0006U => InvalidFunction
-        0x0007U => OutputLimitExceeded
-        0x0008U => Cancelled
-        0x0009U => UnsupportedOperation
+        0x0003U => OutputLimitExceeded
         _ => UnknownServerError(code=code.to_uint16(), message~)
       }
     }

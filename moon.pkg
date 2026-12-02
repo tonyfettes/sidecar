@@ -1,6 +1,5 @@
 import {
   "moonbitlang/core/async",
-  "moonbitlang/core/async/aqueue",
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
   "moonbitlang/core/async/socket",
@@ -19,7 +18,6 @@ formatter(ignore: [ "embedded_server.generated.mbt" ])
 options(
   "allow-experimental-packages": [
     "moonbitlang/core/async",
-    "moonbitlang/core/async/aqueue",
     "moonbitlang/core/async/fs",
     "moonbitlang/core/async/process",
     "moonbitlang/core/async/socket",
