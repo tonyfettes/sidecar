@@ -1,4 +1,4 @@
-#include "sidecar.h"
+#include "moonbit_sidecar.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -19,19 +19,19 @@ static void sleep_ms(uint32_t ms) {
 
 static atomic_int g_init_count = 0;
 
-SIDECAR_EXPORT int32_t sidecar_lib_init(void) {
+static int32_t plugin_init(void) {
   atomic_fetch_add(&g_init_count, 1);
   return 0;
 }
 
-SIDECAR_EXPORT void sidecar_lib_deinit(void) {
+static void plugin_deinit(void) {
   atomic_fetch_sub(&g_init_count, 1);
 }
 
 /* Echoes input bytes back using api->write. */
-SIDECAR_EXPORT void echo(
-    const sidecar_api_t *api,
-    sidecar_ctx_t *ctx,
+static void echo(
+    const moonbit_sidecar_api_t *api,
+    moonbit_sidecar_ctx_t *ctx,
     const uint8_t *input,
     size_t input_len
 ) {
@@ -42,9 +42,9 @@ SIDECAR_EXPORT void echo(
 
 /* Adds two little-endian u32 integers using reserve/commit (zero-copy).
  * User-space framing: 0x00 + u32le sum on success, 0x01 + UTF-8 message on error. */
-SIDECAR_EXPORT void add_u32(
-    const sidecar_api_t *api,
-    sidecar_ctx_t *ctx,
+static void add_u32(
+    const moonbit_sidecar_api_t *api,
+    moonbit_sidecar_ctx_t *ctx,
     const uint8_t *input,
     size_t input_len
 ) {
@@ -71,9 +71,9 @@ SIDECAR_EXPORT void add_u32(
 
 /* Sleeps for `delay_ms` (first 4 bytes u32le) and echoes the remaining bytes.
  * Used to verify concurrent out-of-order CALL execution. */
-SIDECAR_EXPORT void slow_echo(
-    const sidecar_api_t *api,
-    sidecar_ctx_t *ctx,
+static void slow_echo(
+    const moonbit_sidecar_api_t *api,
+    moonbit_sidecar_ctx_t *ctx,
     const uint8_t *input,
     size_t input_len
 ) {
@@ -98,9 +98,9 @@ SIDECAR_EXPORT void slow_echo(
 
 /* Demonstrates writing partial output, hitting a user-space error, calling
  * api->reset(ctx), and emitting a user-defined error payload (0x01 + msg). */
-SIDECAR_EXPORT void partial_then_reset(
-    const sidecar_api_t *api,
-    sidecar_ctx_t *ctx,
+static void partial_then_reset(
+    const moonbit_sidecar_api_t *api,
+    moonbit_sidecar_ctx_t *ctx,
     const uint8_t *input,
     size_t input_len
 ) {
@@ -115,4 +115,25 @@ SIDECAR_EXPORT void partial_then_reset(
   if (input_len > 0) {
     api->write(ctx, input, input_len);
   }
+}
+
+static const moonbit_sidecar_export_t g_exports[] = {
+  MOONBIT_SIDECAR_FN(echo),
+  MOONBIT_SIDECAR_FN(add_u32),
+  MOONBIT_SIDECAR_FN(slow_echo),
+  MOONBIT_SIDECAR_FN(partial_then_reset),
+};
+
+static const moonbit_sidecar_plugin_t g_plugin = {
+  .abi_version = MOONBIT_SIDECAR_ABI_VERSION,
+  .struct_size = sizeof(moonbit_sidecar_plugin_t),
+  .init = plugin_init,
+  .deinit = plugin_deinit,
+  .exports = g_exports,
+  .export_count = sizeof(g_exports) / sizeof(g_exports[0]),
+};
+
+MOONBIT_SIDECAR_EXPORT const moonbit_sidecar_plugin_t *
+moonbit_sidecar_plugin(void) {
+  return &g_plugin;
 }

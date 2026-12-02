@@ -86,7 +86,7 @@ pub(all) suberror SidecarError {
   UnknownOpcode(Byte)
   /// Frame structure was truncated, corrupted, or unexpected for the request.
   MalformedFrame
-  /// Server failed to open a shared library or `sidecar_lib_init` returned non-zero.
+  /// Server failed to open a shared library, validate `moonbit_sidecar_plugin`, or `init` returned non-zero.
   LoadFailed(String)
   /// Server could not find the requested symbol in the library.
   SymbolNotFound(String)

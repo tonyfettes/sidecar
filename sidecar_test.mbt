@@ -55,7 +55,7 @@ async test "sidecar echo, add_u32, error, unload, and EOF close" {
     }
     inspect(@utf8.decode_lossy(err_msg), content="user error: boom")
 
-    // 4. Missing symbol raises typed SymbolNotFound
+    // 4. Missing or non-exported (e.g. libc) symbols raise typed SymbolNotFound
     let missing_sym = try {
       let _ = library.find("does_not_exist")
       "unexpected ok"
@@ -64,6 +64,14 @@ async test "sidecar echo, add_u32, error, unload, and EOF close" {
       other => "other: \{other}"
     }
     inspect(missing_sym, content="missing:does_not_exist")
+    let libc_sym = try {
+      let _ = library.find("free")
+      "unexpected ok"
+    } catch {
+      @sidecar.SymbolNotFound(sym) => "missing:\{sym}"
+      other => "other: \{other}"
+    }
+    inspect(libc_sym, content="missing:free")
 
     // 5. Unload invalidates both existing function handles and future finds
     library.unload()

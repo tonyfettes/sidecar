@@ -1,10 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const protocol = @import("protocol.zig");
 
 pub const SidecarCtx = opaque {};
 
 pub const SidecarApi = extern struct {
     abi_version: u32,
+    struct_size: u32,
     write: *const fn (ctx: *SidecarCtx, data: [*]const u8, len: usize) callconv(.c) c_int,
     reserve: *const fn (ctx: *SidecarCtx, cap: usize) callconv(.c) ?[*]u8,
     commit: *const fn (ctx: *SidecarCtx, written_len: usize) callconv(.c) c_int,
@@ -19,8 +21,24 @@ pub const SidecarFn = *const fn (
     input_len: usize,
 ) callconv(.c) void;
 
-pub const LibInitFn = *const fn () callconv(.c) i32;
-pub const LibDeinitFn = *const fn () callconv(.c) void;
+pub const InitFn = *const fn () callconv(.c) i32;
+pub const DeinitFn = *const fn () callconv(.c) void;
+
+pub const SidecarExport = extern struct {
+    name: ?[*:0]const u8,
+    @"fn": ?SidecarFn,
+};
+
+pub const SidecarPlugin = extern struct {
+    abi_version: u32,
+    struct_size: u32,
+    init: ?InitFn,
+    deinit: ?DeinitFn,
+    exports: ?[*]const SidecarExport,
+    export_count: usize,
+};
+
+pub const PluginEntryFn = *const fn () callconv(.c) ?*const SidecarPlugin;
 
 pub const SharedLib = struct {
     const is_windows = builtin.os.tag == .windows;
@@ -66,7 +84,14 @@ pub const SharedLib = struct {
         } else {
             const path_z = try gpa.dupeZ(u8, path);
             defer gpa.free(path_z);
-            const h = std.c.dlopen(path_z.ptr, .{ .LAZY = true }) orelse {
+            var flags: std.c.RTLD = .{ .NOW = true };
+            if (comptime @hasField(std.c.RTLD, "LOCAL")) {
+                flags.LOCAL = true;
+            }
+            if (comptime @hasField(std.c.RTLD, "GLOBAL")) {
+                flags.GLOBAL = false;
+            }
+            const h = std.c.dlopen(path_z.ptr, flags) orelse {
                 const msg = if (std.c.dlerror()) |c_err| std.mem.span(c_err) else "dlopen failed";
                 return .{ .err = try gpa.dupe(u8, msg) };
             };
@@ -93,10 +118,19 @@ pub const SharedLib = struct {
     }
 };
 
+fn deinitExportsMap(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged(SidecarFn)) void {
+    var it = map.keyIterator();
+    while (it.next()) |key_ptr| {
+        gpa.free(key_ptr.*);
+    }
+    map.deinit(gpa);
+}
+
 const LibEntry = struct {
     id: u32,
     lib: SharedLib,
-    deinit_fn: ?LibDeinitFn,
+    deinit_fn: ?DeinitFn,
+    exports: std.StringHashMapUnmanaged(SidecarFn) = .empty,
     active_calls: usize = 0,
     unloading: bool = false,
     func_ids: std.ArrayList(u32) = .empty,
@@ -136,16 +170,73 @@ pub const Registry = struct {
             .ok => |l| l,
             .err => |msg| return .{ .err = msg },
         };
+        var committed = false;
+        defer if (!committed) lib.close();
 
-        if (lib.lookup(LibInitFn, "sidecar_lib_init")) |init_fn| {
-            const rc = init_fn();
-            if (rc != 0) {
-                lib.close();
-                return .{ .err = try std.fmt.allocPrint(self.gpa, "sidecar_lib_init returned {d}", .{rc}) };
+        const entry_fn = lib.lookup(PluginEntryFn, "moonbit_sidecar_plugin") orelse {
+            return .{ .err = try self.gpa.dupe(u8, "missing required symbol 'moonbit_sidecar_plugin'") };
+        };
+
+        const plugin = entry_fn() orelse {
+            return .{ .err = try self.gpa.dupe(u8, "moonbit_sidecar_plugin returned NULL") };
+        };
+
+        if (plugin.abi_version != protocol.abi_version) {
+            return .{ .err = try std.fmt.allocPrint(
+                self.gpa,
+                "unsupported plugin abi_version {d} (expected {d})",
+                .{ plugin.abi_version, protocol.abi_version },
+            ) };
+        }
+
+        if (plugin.struct_size < @sizeOf(SidecarPlugin)) {
+            return .{ .err = try std.fmt.allocPrint(
+                self.gpa,
+                "invalid moonbit_sidecar_plugin_t struct_size {d} (minimum {d})",
+                .{ plugin.struct_size, @sizeOf(SidecarPlugin) },
+            ) };
+        }
+
+        var exports_map: std.StringHashMapUnmanaged(SidecarFn) = .empty;
+        defer if (!committed) deinitExportsMap(self.gpa, &exports_map);
+
+        if (plugin.export_count > 0) {
+            const exports_ptr = plugin.exports orelse {
+                return .{ .err = try self.gpa.dupe(u8, "moonbit_sidecar_plugin exports is NULL with non-zero export_count") };
+            };
+            try exports_map.ensureTotalCapacity(self.gpa, @intCast(plugin.export_count));
+            for (0..plugin.export_count) |i| {
+                const exp = exports_ptr[i];
+                const name_z = exp.name orelse {
+                    return .{ .err = try std.fmt.allocPrint(self.gpa, "export entry {d} has NULL name", .{i}) };
+                };
+                const name = std.mem.span(name_z);
+                if (name.len == 0) {
+                    return .{ .err = try std.fmt.allocPrint(self.gpa, "export entry {d} has empty name", .{i}) };
+                }
+                const fn_ptr = exp.@"fn" orelse {
+                    return .{ .err = try std.fmt.allocPrint(self.gpa, "export '{s}' has NULL function pointer", .{name}) };
+                };
+                if (exports_map.contains(name)) {
+                    return .{ .err = try std.fmt.allocPrint(self.gpa, "duplicate exported function '{s}'", .{name}) };
+                }
+                const key = try self.gpa.dupe(u8, name);
+                errdefer self.gpa.free(key);
+                try exports_map.put(self.gpa, key, fn_ptr);
             }
         }
 
-        const deinit_fn = lib.lookup(LibDeinitFn, "sidecar_lib_deinit");
+        var init_called = false;
+        if (plugin.init) |init_fn| {
+            const rc = init_fn();
+            if (rc != 0) {
+                return .{ .err = try std.fmt.allocPrint(self.gpa, "moonbit_sidecar_plugin.init returned {d}", .{rc}) };
+            }
+            init_called = true;
+        }
+        defer if (!committed and init_called) {
+            if (plugin.deinit) |deinit_fn| deinit_fn();
+        };
 
         const entry = try self.gpa.create(LibEntry);
         errdefer self.gpa.destroy(entry);
@@ -157,9 +248,11 @@ pub const Registry = struct {
         entry.* = .{
             .id = lib_id,
             .lib = lib,
-            .deinit_fn = deinit_fn,
+            .deinit_fn = plugin.deinit,
+            .exports = exports_map,
         };
         try self.libs.put(self.gpa, lib_id, entry);
+        committed = true;
         return .{ .ok = lib_id };
     }
 
@@ -170,16 +263,13 @@ pub const Registry = struct {
     };
 
     pub fn find(self: *Registry, io: std.Io, lib_id: u32, symbol: []const u8) !FindResult {
-        const symbol_z = try self.gpa.dupeZ(u8, symbol);
-        defer self.gpa.free(symbol_z);
-
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
         const entry = self.libs.get(lib_id) orelse return .invalid_lib;
         if (entry.unloading) return .invalid_lib;
 
-        const fn_ptr = entry.lib.lookup(SidecarFn, symbol_z) orelse return .symbol_not_found;
+        const fn_ptr = entry.exports.get(symbol) orelse return .symbol_not_found;
         const func_id = self.allocFuncId();
         try entry.func_ids.append(self.gpa, func_id);
         errdefer _ = entry.func_ids.pop();
@@ -246,6 +336,7 @@ pub const Registry = struct {
         if (entry.deinit_fn) |deinit_fn| {
             deinit_fn();
         }
+        deinitExportsMap(self.gpa, &entry.exports);
         entry.lib.close();
         entry.func_ids.deinit(self.gpa);
         self.gpa.destroy(entry);
@@ -292,6 +383,7 @@ pub const Registry = struct {
             if (entry.deinit_fn) |deinit_fn| {
                 deinit_fn();
             }
+            deinitExportsMap(self.gpa, &entry.exports);
             entry.lib.close();
             entry.func_ids.deinit(self.gpa);
             self.gpa.destroy(entry);

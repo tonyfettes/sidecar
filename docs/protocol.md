@@ -4,7 +4,7 @@
 
 `sidecar` provides a cross-platform dynamic-library RPC bridge between a MoonBit client (supporting `wasm` and `native` targets via `moonbitlang/async`) and a lightweight native server implemented in Zig.
 
-Downstream library authors compile a small native shared library (`.dylib` / `.so` / `.dll`) exporting functions that conform to `include/sidecar.h`, and MoonBit code loads and calls those functions over a multiplexed binary RPC channel.
+Downstream library authors compile a small native shared library (`.dylib` / `.so` / `.dll`) exporting a single `moonbit_sidecar_plugin` descriptor conforming to `include/moonbit_sidecar.h`, and MoonBit code loads and calls its registered functions over a multiplexed binary RPC channel.
 
 ---
 
@@ -22,7 +22,7 @@ To keep `stdin`/`stdout`/`stderr` completely free (preventing `printf` in loaded
 4. **Server connects** to `127.0.0.1:<P>`, enables `TCP_NODELAY`, and immediately sends a `HELLO` frame (`req_id = 0`) containing the raw 32-byte token and server metadata.
 5. **Client accepts** a single connection, immediately closes the listener socket, reads the first frame, verifies that it is a valid `HELLO` frame matching `T`, and enters the multiplexed RPC session. If token validation fails, the client closes the connection and terminates the sidecar process.
 
-If the TCP connection drops (EOF or reset), the sidecar immediately initiates clean shutdown (`sidecar_lib_deinit` on loaded libraries) and exits to avoid orphan processes.
+If the TCP connection drops (EOF or reset), the sidecar immediately initiates clean shutdown (invoking each loaded plugin's `deinit` hook) and exits to avoid orphan processes.
 
 ---
 
@@ -91,18 +91,18 @@ lib_ext:        [lib_ext_len]u8  // e.g. "dylib", "so", "dll"
 - On `UNLOAD(lib_id)`:
   1. The library is marked unloading and all `func_id` handles belonging to it are immediately invalidated for new `FIND`/`CALL` requests.
   2. The server waits until all in-flight `CALL` invocations into that library complete.
-  3. If the library exported `sidecar_lib_deinit`, it is invoked once.
+  3. If the plugin descriptor provided a `deinit` hook, it is invoked once.
   4. The shared library handle is closed (`dlclose` / `FreeLibrary`), and `UNLOADED` is sent.
 - **Session Teardown (Transport Close / TCP EOF)**:
   There is no separate application-level `CLOSE` frame; closing the underlying TCP connection (normal `sidecar.close()` or client exit/crash) is the single teardown trigger:
   1. Client closes the TCP connection (sending TCP FIN) and waits for the sidecar process to exit (falling back to termination signal only on timeout).
-  2. Server observes TCP EOF, stops reading new requests, sets its closing/cancellation flag, waits for in-flight worker calls to finish, invokes `sidecar_lib_deinit` and closes all remaining loaded libraries, and exits with status `0`.
+  2. Server observes TCP EOF, stops reading new requests, sets its closing/cancellation flag, waits for in-flight worker calls to finish, invokes each loaded plugin's `deinit` hook and closes all remaining loaded libraries, and exits with status `0`.
   3. Process exit serves as the synchronization barrier guaranteeing that all library `deinit` hooks have completed before the client's task group returns.
 
 ### 4.3 `CANCEL` (Reserved in v1)
 
 Opcode `0x0A` (`CANCEL`) is reserved for cooperative cancellation of an in-flight request (`target_req_id:u32le`). In v1:
-- `sidecar_api_t` already exposes `is_cancelled(ctx)` so plugin authors can write forward-compatible cancellation checks (it returns `true` when the server is shutting down on EOF).
+- `moonbit_sidecar_api_t` already exposes `is_cancelled(ctx)` so plugin authors can write forward-compatible cancellation checks (it returns `true` when the server is shutting down on EOF).
 - Sending `CANCEL` in v1 returns `ERROR(UNSUPPORTED)`.
 
 ---
@@ -116,10 +116,10 @@ the `CALLED` byte payload.
 | Code | Name | Meaning |
 |---|---|---|
 | `0x0001` | `INVALID_FRAME` | Unsupported protocol version, unknown opcode, or malformed payload |
-| `0x0002` | `LIB_LOAD_FAILED` | Failed to open shared library or `sidecar_lib_init` returned non-zero |
+| `0x0002` | `LIB_LOAD_FAILED` | Failed to open shared library, validate `moonbit_sidecar_plugin`, or `init` returned non-zero |
 | `0x0003` | `INVALID_LIB_ID` | Unknown or already unloaded `lib_id` |
 | `0x0004` | `LIB_BUSY` | Library cannot be unloaded because it is busy |
-| `0x0005` | `SYMBOL_NOT_FOUND` | Symbol not found in library (message carries the symbol name) |
+| `0x0005` | `SYMBOL_NOT_FOUND` | Function name not found in plugin's export table (message carries the symbol name) |
 | `0x0006` | `INVALID_FUNC_ID` | Unknown or invalidated `func_id` |
 | `0x0007` | `FRAME_TOO_LARGE` | Payload or output exceeds `max_frame_size` or server ran out of memory |
 | `0x0008` | `CANCELLED` | Request was cancelled |
@@ -127,19 +127,43 @@ the `CALLED` byte payload.
 
 ---
 
-## 6. Plugin C ABI (`include/sidecar.h`)
+## 6. Plugin C ABI (`include/moonbit_sidecar.h`)
 
-Shared libraries loaded via `LOAD` export callable entrypoints with signature:
+Shared libraries loaded via `LOAD` expose **a single required exported symbol** `moonbit_sidecar_plugin` returning a pointer to a static `moonbit_sidecar_plugin_t` descriptor. All handler functions and lifecycle hooks can remain `static`, preventing symbol collisions with libc or other loaded plugins:
 
 ```c
-void my_func(
-    const sidecar_api_t *api,
-    sidecar_ctx_t *ctx,
+static void my_func(
+    const moonbit_sidecar_api_t *api,
+    moonbit_sidecar_ctx_t *ctx,
     const uint8_t *input,
     size_t input_len
-);
+) {
+  ...
+}
+
+static const moonbit_sidecar_export_t exports[] = {
+  MOONBIT_SIDECAR_FN(my_func),
+};
+
+static const moonbit_sidecar_plugin_t plugin = {
+  .abi_version  = MOONBIT_SIDECAR_ABI_VERSION,
+  .struct_size  = sizeof(moonbit_sidecar_plugin_t),
+  .init         = my_init,    /* optional, NULL if unused */
+  .deinit       = my_deinit,  /* optional, NULL if unused */
+  .exports      = exports,
+  .export_count = sizeof(exports) / sizeof(exports[0]),
+};
+
+MOONBIT_SIDECAR_EXPORT const moonbit_sidecar_plugin_t *
+moonbit_sidecar_plugin(void) {
+  return &plugin;
+}
 ```
 
+- **Load-time validation & isolation**:
+  - On POSIX, shared libraries are opened with `RTLD_NOW | RTLD_LOCAL` so missing dependencies fail immediately during `LOAD` and plugin symbols do not leak into the global namespace.
+  - During `LOAD`, the server resolves `moonbit_sidecar_plugin`, validates `abi_version == MOONBIT_SIDECAR_ABI_VERSION`, `struct_size >= sizeof(moonbit_sidecar_plugin_t)`, and every `exports[]` entry (non-empty unique names, non-NULL function pointers), then runs `init` if non-NULL.
+  - `FIND` looks up names strictly in the validated `exports[]` table rather than calling `dlsym`.
 - **Memory ownership**:
   - `input` is read-only and valid for the duration of the call (16-byte aligned).
   - Output bytes are written through `api->write` or zero-copy `api->reserve`/`api->commit` (with `api->reset` to discard partial output before writing an alternative payload). The underlying buffer is owned and reclaimed by the Zig sidecar after the call returns—**no `free` callback is required**, avoiding cross-DLL heap mismatches (especially on Windows).
@@ -148,8 +172,8 @@ void my_func(
   - Business/application errors are encoded in user space inside the output bytes written via `api` (for example, a leading status byte + structured fields like `errno`).
   - If output exceeds `max_frame_size` (and is not cleared with `api->reset`), the sidecar automatically replies with `ERROR(FRAME_TOO_LARGE)`.
 - **Optional library lifecycle hooks**:
-  - `int32_t sidecar_lib_init(void)`: If exported, called once during `LOAD`. Returning non-zero aborts `LOAD` and unloads the library.
-  - `void sidecar_lib_deinit(void)`: If exported, called once during `UNLOAD` or on transport close (TCP EOF) after all in-flight calls drain and before `dlclose`/`FreeLibrary`.
+  - `int32_t (*init)(void)`: If non-NULL in `moonbit_sidecar_plugin_t`, called once during `LOAD`. Returning non-zero aborts `LOAD` and unloads the library.
+  - `void (*deinit)(void)`: If non-NULL in `moonbit_sidecar_plugin_t`, called once during `UNLOAD` or on transport close (TCP EOF) after all in-flight calls drain and before `dlclose`/`FreeLibrary`.
 - **Thread safety**:
   - Because `CALL` requests run concurrently on worker threads, plugins that share mutable global state across calls must synchronize access internally.
 

@@ -118,8 +118,8 @@ async fn accept_handshake(
 ///
 /// Closing the TCP connection (via `defer sidecar.close()`, or automatically
 /// when `group` exits) triggers graceful server shutdown: the sidecar observes
-/// TCP EOF, drains active calls, invokes `sidecar_lib_deinit` on all loaded
-/// libraries, and exits with status 0. The task group waits up to
+/// TCP EOF, drains active calls, invokes each loaded plugin's `deinit` hook,
+/// and exits with status 0. The task group waits up to
 /// `shutdown_timeout_ms` for clean exit before falling back to a termination
 /// signal.
 pub async fn spawn(
@@ -419,7 +419,7 @@ pub async fn Sidecar::load_bytes(
 ///|
 /// Synchronously close the TCP transport, signaling EOF to the sidecar server.
 /// Safe to use with `defer sidecar.close()`. Upon observing EOF, the sidecar
-/// drains active calls, invokes `sidecar_lib_deinit` on all loaded libraries,
+/// drains active calls, invokes each loaded plugin's `deinit` hook,
 /// and exits cleanly.
 pub fn Sidecar::close(self : Sidecar) -> Unit {
   if !self.closed {
@@ -448,7 +448,7 @@ pub async fn Sidecar::wait(self : Sidecar) -> Int {
 }
 
 ///|
-/// Resolve an exported symbol matching `sidecar_fn_t` from this library.
+/// Resolve an exported function from this plugin's `moonbit_sidecar_plugin_t` table.
 pub async fn Library::find(self : Library, symbol : String) -> Function {
   if self.unloaded {
     raise LibraryUnloaded
@@ -463,7 +463,7 @@ pub async fn Library::find(self : Library, symbol : String) -> Function {
 
 ///|
 /// Unload this library from the sidecar process, waiting for active calls into
-/// this library to drain and invoking `sidecar_lib_deinit` if present.
+/// this library to drain and invoking its `deinit` hook if present.
 pub async fn Library::unload(self : Library) -> Unit {
   if self.unloaded {
     return

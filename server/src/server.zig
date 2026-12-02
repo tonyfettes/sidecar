@@ -99,6 +99,7 @@ fn cIsCancelled(ctx: *dynlib.SidecarCtx) callconv(.c) bool {
 
 const sidecar_api: dynlib.SidecarApi = .{
     .abi_version = protocol.abi_version,
+    .struct_size = @sizeOf(dynlib.SidecarApi),
     .write = cWrite,
     .reserve = cReserve,
     .commit = cCommit,
