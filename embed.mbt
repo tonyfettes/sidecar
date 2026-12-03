@@ -1,25 +1,102 @@
 ///|
-/// A gzip-compressed native binary embedded internally for `sidecar-server`.
-priv struct EmbeddedArtifact {
+/// Host operating system and CPU architecture pair used to select a native
+/// sidecar executable.
+#derive(Eq, Hash, @debug.Debug)
+pub struct Platform {
+  os : String
+  arch : String
+}
+
+///|
+/// Return the canonical `"<os>-<arch>"` platform key (for example
+/// `"macos-aarch64"`, `"linux-x86_64"`, `"windows-x86_64"`).
+pub fn Platform::key(self : Platform) -> String {
+  "\{self.os}-\{self.arch}"
+}
+
+///|
+/// A single platform-specific native executable embedded in a `Bundle`.
+pub struct Artifact {
   filename : String
-  sha256 : String
-  gzip_bytes : Bytes
+  key : String
+  bytes : Bytes
+  gzip : Bool
 }
 
 ///|
-fn EmbeddedArtifact::new(
+/// Construct an `Artifact` with a build-time precomputed content `key` so cache
+/// hits skip decompression and hashing entirely.
+pub fn Artifact::Artifact(
   filename~ : String,
-  sha256~ : String,
-  gzip_bytes~ : Bytes,
-) -> EmbeddedArtifact {
-  { filename, sha256, gzip_bytes, }
+  key~ : String,
+  bytes~ : Bytes,
+  gzip~ : Bool = true,
+) -> Artifact {
+  { filename, key, bytes, gzip, }
 }
 
 ///|
-let cached_host_platform : Ref[String?] = Ref(None)
+/// A multi-platform collection of embedded native sidecar executables keyed by
+/// `Platform::key()` (e.g. `"macos-aarch64"`).
+///
+/// When `env_override` is set and that environment variable is non-empty at
+/// runtime, `Bundle::resolve` returns the override path directly without
+/// touching the embedded artifacts or disk cache (ideal for local iteration).
+pub struct Bundle {
+  name : String
+  artifacts : Map[String, Artifact]
+  env_override : String?
+}
 
 ///|
-async fn host_platform() -> String {
+/// Construct a `Bundle` from a platform-keyed map of `Artifact` entries.
+pub fn Bundle::Bundle(
+  name~ : String,
+  artifacts~ : Map[String, Artifact],
+  env_override? : String,
+) -> Bundle {
+  { name, artifacts, env_override, }
+}
+
+///|
+/// Resolves a native sidecar executable path on disk for the current host
+/// `Platform`.
+///
+/// Built-in implementation: `Bundle` (embedded compressed binaries with
+/// precomputed cache keys and optional `env_override`). Downstream libraries
+/// with very large native binaries can implement `Plugin` to download or locate
+/// binaries on demand and store them via `materialize_cached`.
+pub(open) trait Plugin {
+  async fn resolve(Self, Platform) -> String
+}
+
+///|
+pub impl Plugin for Bundle with fn resolve(self, platform) {
+  if self.env_override is Some(env_name) &&
+    @env.get_env_var(env_name) is Some(override_path) &&
+    !override_path.is_empty() {
+    return override_path
+  }
+  let plat_key = platform.key()
+  match self.artifacts.get(plat_key) {
+    Some(artifact) =>
+      materialize_cached(
+        name=self.name,
+        filename=artifact.filename,
+        key=artifact.key,
+        artifact.bytes[:],
+        gzip=artifact.gzip,
+      )
+    None => raise UnsupportedPlatform(platform=plat_key)
+  }
+}
+
+///|
+let cached_host_platform : Ref[Platform?] = Ref(None)
+
+///|
+/// Detect and cache the current host `Platform` (`os` and `arch`).
+pub async fn host_platform() -> Platform {
   if cached_host_platform.val is Some(p) {
     return p
   }
@@ -34,7 +111,7 @@ async fn host_platform() -> String {
   }
   let arch = match @async.platform {
     Windows =>
-      match @env.get_env_vars().get("PROCESSOR_ARCHITECTURE") {
+      match @env.get_env_var("PROCESSOR_ARCHITECTURE") {
         Some("ARM64") | Some("arm64") => "aarch64"
         _ => "x86_64"
       }
@@ -53,43 +130,51 @@ async fn host_platform() -> String {
       }
     }
   }
-  let key = "\{os}-\{arch}"
-  cached_host_platform.val = Some(key)
-  key
+  let platform : Platform = { os, arch, }
+  cached_host_platform.val = Some(platform)
+  platform
 }
 
 ///|
-fn resolve_cache_root() -> String {
-  let vars = @env.get_env_vars()
-  if vars.get("SIDECAR_CACHE_DIR") is Some(dir) && !dir.is_empty() {
+let cached_fallback_root : Ref[String?] = Ref(None)
+
+///|
+async fn resolve_cache_root() -> String {
+  if @env.get_env_var("SIDECAR_CACHE_DIR") is Some(dir) && !dir.is_empty() {
     return dir
   }
   match @async.platform {
     Windows => {
-      if vars.get("LOCALAPPDATA") is Some(d) && !d.is_empty() {
+      if @env.get_env_var("LOCALAPPDATA") is Some(d) && !d.is_empty() {
         return "\{d}\\moonbit-sidecar"
       }
-      if vars.get("TEMP") is Some(d) && !d.is_empty() {
+      if @env.get_env_var("TEMP") is Some(d) && !d.is_empty() {
         return "\{d}\\moonbit-sidecar"
       }
-      if vars.get("TMP") is Some(d) && !d.is_empty() {
+      if @env.get_env_var("TMP") is Some(d) && !d.is_empty() {
         return "\{d}\\moonbit-sidecar"
       }
-      ".moonbit-sidecar"
     }
     _ => {
-      if vars.get("XDG_CACHE_HOME") is Some(d) && !d.is_empty() {
+      if @env.get_env_var("XDG_CACHE_HOME") is Some(d) && !d.is_empty() {
         return "\{d}/moonbit-sidecar"
       }
-      if vars.get("HOME") is Some(d) && !d.is_empty() {
+      if @env.get_env_var("HOME") is Some(d) && !d.is_empty() {
         return "\{d}/.cache/moonbit-sidecar"
       }
-      if vars.get("TMPDIR") is Some(d) && !d.is_empty() {
-        return "\{d}/moonbit-sidecar"
-      }
-      "/tmp/moonbit-sidecar"
     }
   }
+  // Never fall back to a world-writable fixed `/tmp/moonbit-sidecar` path;
+  // allocate a private 0o700 temp directory instead.
+  if cached_fallback_root.val is Some(dir) {
+    return dir
+  }
+  let dir = @fs.tmpdir(prefix="moonbit-sidecar-")
+  if !(@async.platform is Windows) {
+    @fs.chmod(dir, 0o700)
+  }
+  cached_fallback_root.val = Some(dir)
+  dir
 }
 
 ///|
@@ -103,160 +188,68 @@ fn join_path(a : String, b : String) -> String {
 }
 
 ///|
-fn short_hash(sha256 : String) -> String {
-  if sha256.length() > 16 {
-    sha256[:16].to_owned()
-  } else if sha256.is_empty() {
+fn sanitize_key(key : String) -> String {
+  if key.length() > 16 {
+    key[:16].to_owned()
+  } else if key.is_empty() {
     "default"
   } else {
-    sha256
+    key
   }
 }
 
 ///|
-fn rotr32(x : UInt32, n : Int32) -> UInt32 {
-  (x >> n) | (x << (32 - n))
-}
-
-///|
-fn sha256_hex(data : BytesView) -> String {
-  let k : FixedArray[UInt32] = [
-    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U,
-    0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
-    0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U,
-    0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
-    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U,
-    0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
-    0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
-    0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
-    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU,
-    0x5b9cca4fU, 0x682e6ff3U, 0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
-    0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
-  ]
-  let mut h0 = 0x6a09e667U
-  let mut h1 = 0xbb67ae85U
-  let mut h2 = 0x3c6ef372U
-  let mut h3 = 0xa54ff53aU
-  let mut h4 = 0x510e527fU
-  let mut h5 = 0x9b05688cU
-  let mut h6 = 0x1f83d9abU
-  let mut h7 = 0x5be0cd19U
-
-  let len = data.length()
-  let bit_len = len.to_uint64() * 8UL
-  let pad_len = {
-    let rem = (len + 9) % 64
-    if rem == 0 {
-      len + 9
-    } else {
-      len + 9 + (64 - rem)
-    }
+fn fnv1a_64_hex(data : BytesView) -> String {
+  let mut h = 0xcbf29ce484222325UL
+  for b in data {
+    h = (h ^ b.to_uint64()) * 0x100000001b3UL
   }
-  let padded = FixedArray::make(pad_len, b'\x00')
-  for i in 0..<len {
-    padded[i] = data[i]
-  }
-  padded[len] = b'\x80'
-  for i in 0..<8 {
-    let shift = (7 - i) * 8
-    padded[pad_len - 8 + i] = ((bit_len >> shift) & 0xFFUL).to_byte()
-  }
-
-  let w = FixedArray::make(64, 0U)
-  let mut off = 0
-  while off < pad_len {
-    for i in 0..<16 {
-      let j = off + i * 4
-      w[i] = (padded[j].to_uint() << 24) |
-        (padded[j + 1].to_uint() << 16) |
-        (padded[j + 2].to_uint() << 8) |
-        padded[j + 3].to_uint()
-    }
-    for i in 16..<64 {
-      let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
-      let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1
-    }
-    let mut a = h0
-    let mut b = h1
-    let mut c = h2
-    let mut d = h3
-    let mut e = h4
-    let mut f = h5
-    let mut g = h6
-    let mut h = h7
-    for i in 0..<64 {
-      let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
-      let ch = (e & f) ^ (e.lnot() & g)
-      let temp1 = h + s1 + ch + k[i] + w[i]
-      let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
-      let maj = (a & b) ^ (a & c) ^ (b & c)
-      let temp2 = s0 + maj
-      h = g
-      g = f
-      f = e
-      e = d + temp1
-      d = c
-      c = b
-      b = a
-      a = temp1 + temp2
-    }
-    h0 = h0 + a
-    h1 = h1 + b
-    h2 = h2 + c
-    h3 = h3 + d
-    h4 = h4 + e
-    h5 = h5 + f
-    h6 = h6 + g
-    h7 = h7 + h
-    off += 64
-  }
-
   let hex_chars = "0123456789abcdef"
-  let sb = StringBuilder(capacity=64)
-  for word in [h0, h1, h2, h3, h4, h5, h6, h7] {
-    for shift in [28, 24, 20, 16, 12, 8, 4, 0] {
-      let nibble = ((word >> shift) & 0xFU).reinterpret_as_int()
-      sb.write_char(hex_chars[nibble].to_int().unsafe_to_char())
-    }
+  let sb = StringBuilder(capacity=16)
+  for shift in [60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0] {
+    let nibble = ((h >> shift) & 0xFUL).to_int()
+    sb.write_char(hex_chars[nibble].to_int().unsafe_to_char())
   }
   sb.to_string()
 }
 
 ///|
-async fn materialize_cached(
+/// Materialize an executable artifact into the user-private (`0o700`) cache
+/// directory using a precomputed cache `key`.
+///
+/// If the cached file already exists, returns immediately with zero
+/// decompression and zero hashing.
+pub async fn materialize_cached(
   name~ : String,
   filename~ : String,
-  cache_key~ : String,
+  key~ : String,
   bytes : BytesView,
-  gzip~ : Bool,
-  executable~ : Bool,
+  gzip~ : Bool = false,
 ) -> String {
   let cache_root = resolve_cache_root()
-  let target_dir = join_path(join_path(cache_root, name), short_hash(cache_key))
+  let target_dir = join_path(join_path(cache_root, name), sanitize_key(key))
   let target_path = join_path(target_dir, filename)
 
   if @fs.exists(target_path) {
     return target_path
   }
 
-  @fs.mkdir(target_dir, recursive=true, allow_existing=true)
+  @fs.mkdir(cache_root, permission=0o700, recursive=true, allow_existing=true)
+  @fs.mkdir(target_dir, permission=0o700, recursive=true, allow_existing=true)
+  if !(@async.platform is Windows) {
+    @fs.chmod(cache_root, 0o700)
+    @fs.chmod(target_dir, 0o700)
+  }
 
   let raw : BytesView = if gzip { @gzip.decompress(bytes)[:] } else { bytes }
-  let (_, suffix) = generate_token()
-  let tmp_path = "\{target_path}.tmp.\{suffix[:12]}"
-  let perm = if executable { 0o755 } else { 0o644 }
+  let suffix = bytes_to_hex(os_random_bytes(6)[:])
+  let tmp_path = "\{target_path}.tmp.\{suffix}"
 
   {
     errdefer @fs.remove(tmp_path, allow_missing=true)
-    @fs.write_binary(
-      tmp_path,
-      raw,
-      create_mode=@fs.CreateOrTruncate,
-      permission=perm,
-    )
-    if executable && !(@async.platform is Windows) {
-      @fs.chmod(tmp_path, 0o755)
+    @fs.write_binary(tmp_path, raw, create_mode=@fs.CreateNew, permission=0o700)
+    if !(@async.platform is Windows) {
+      @fs.chmod(tmp_path, 0o700)
     }
     try @fs.rename(tmp_path, target_path, replace=true) catch {
       err =>
@@ -275,18 +268,14 @@ async fn materialize_cached(
 }
 
 ///|
-async fn materialize_embedded_server() -> String {
-  let key = host_platform()
-  match embedded_servers.get(key) {
-    Some(artifact) =>
-      materialize_cached(
-        name="sidecar-server",
-        filename=artifact.filename,
-        cache_key=artifact.sha256,
-        artifact.gzip_bytes[:],
-        gzip=true,
-        executable=true,
-      )
-    None => raise UnsupportedPlatform(platform=key)
-  }
+/// Materialize raw (or gzip-compressed) executable bytes into the user-private
+/// cache directory, deriving a 64-bit FNV-1a cache key automatically.
+pub async fn materialize_bytes(
+  name~ : String,
+  filename~ : String,
+  bytes : BytesView,
+  gzip~ : Bool = false,
+) -> String {
+  let key = fnv1a_64_hex(bytes)
+  materialize_cached(name~, filename~, key~, bytes, gzip~)
 }

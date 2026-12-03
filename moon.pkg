@@ -3,17 +3,19 @@ import {
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
   "moonbitlang/core/async/socket",
-  "moonbitlang/core/buffer",
   "moonbitlang/core/compress/gzip",
   "moonbitlang/core/debug",
-  "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/env",
-  "moonbitlang/core/random",
 }
+
+import {
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
+} for "test"
 
 supported_targets = "+native+wasm"
 
-formatter(ignore: [ "embedded_server.generated.mbt" ])
+formatter(ignore: [ "echo_bundle_test.mbt" ])
 
 options(
   "allow-experimental-packages": [

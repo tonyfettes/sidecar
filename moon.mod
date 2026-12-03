@@ -8,4 +8,4 @@ repository = "https://github.com/tonyfettes/sidecar"
 
 license = "Apache-2.0"
 
-description = "Cross-platform dynamic-library RPC sidecar for MoonBit (WASM & Native)"
+description = "Process-isolated native sidecar packaging and pure-TCP runtime for MoonBit (WASM & Native)"

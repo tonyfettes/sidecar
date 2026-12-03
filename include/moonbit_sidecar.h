@@ -1,151 +1,329 @@
+/*
+ * moonbit_sidecar.h — Single-header C11 SDK for MoonBit native sidecars.
+ *
+ * Usage (standard C/C++ executable):
+ *
+ *   #define MOONBIT_SIDECAR_IMPLEMENTATION
+ *   #include "moonbit_sidecar.h"
+ *
+ *   int32_t moonbit_sidecar_main(moonbit_sidecar_socket_t sock) {
+ *     // `sock` is a connected, mutually-authenticated loopback TCP socket
+ *     // with TCP_NODELAY enabled (blocking by default; SIGPIPE ignored on POSIX).
+ *     // Speak any application protocol (raw bytes, MsgPack, HTTP, JSON-RPC...).
+ *     return 0;
+ *   }
+ *
+ * Optional compile-time switches (define before including with IMPLEMENTATION):
+ * - MOONBIT_SIDECAR_NO_MAIN:
+ *     Do not emit `main` / `mainCRTStartup`; call `moonbit_sidecar_connect`
+ *     and `moonbit_sidecar_close` yourself.
+ * - MOONBIT_SIDECAR_WIN_NOSTDLIB:
+ *     On Windows, emit `mainCRTStartup` (for `-nostdlib -lkernel32 -lws2_32`
+ *     ultra-tiny ~6-8 KB executables with zero CRT).
+ */
+
 #ifndef MOONBIT_SIDECAR_H
 #define MOONBIT_SIDECAR_H
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+typedef SOCKET moonbit_sidecar_socket_t;
+#define MOONBIT_SIDECAR_INVALID_SOCKET INVALID_SOCKET
+#else
+typedef int moonbit_sidecar_socket_t;
+#define MOONBIT_SIDECAR_INVALID_SOCKET (-1)
+#endif
+
+#define MOONBIT_SIDECAR_TOKEN_LEN 32u
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define MOONBIT_SIDECAR_ABI_VERSION 2u
+/*
+ * Connect to 127.0.0.1:$SIDECAR_PORT and complete the mutual 32-byte token
+ * handshake using $SIDECAR_TOKEN (128 hex chars = 32B client + 32B server).
+ * Immediately clears SIDECAR_PORT and SIDECAR_TOKEN from the environment.
+ *
+ * Returns 0 on success (writing the connected socket to `*out_sock`), -1 on error.
+ */
+int moonbit_sidecar_connect(moonbit_sidecar_socket_t *out_sock);
 
-#if defined(_WIN32) || defined(__CYGWIN__)
-#define MOONBIT_SIDECAR_EXPORT __declspec(dllexport)
-#elif defined(__GNUC__) || defined(__clang__)
-#define MOONBIT_SIDECAR_EXPORT __attribute__((visibility("default")))
-#else
-#define MOONBIT_SIDECAR_EXPORT
+/* Gracefully half-close write side and close the socket. */
+void moonbit_sidecar_close(moonbit_sidecar_socket_t sock);
+
+/*
+ * Read exactly `n` bytes from `sock`.
+ * Returns:
+ *   0  on success (all `n` bytes read)
+ *   1  on clean EOF before any byte was read
+ *  -1  on I/O error or unexpected EOF mid-read
+ */
+int moonbit_sidecar_read_all(moonbit_sidecar_socket_t sock, uint8_t *buf, size_t n);
+
+/* Write all `n` bytes to `sock`. Returns 0 on success, -1 on I/O error. */
+int moonbit_sidecar_write_all(moonbit_sidecar_socket_t sock, const uint8_t *buf, size_t n);
+
+#if !defined(MOONBIT_SIDECAR_NO_MAIN)
+int32_t moonbit_sidecar_main(moonbit_sidecar_socket_t sock);
 #endif
-
-/* Opaque session context owned by the sidecar host process. */
-typedef struct moonbit_sidecar_ctx moonbit_sidecar_ctx_t;
-
-/* Status codes returned by moonbit_sidecar_api_t::recv and send. */
-typedef enum moonbit_sidecar_status {
-  MOONBIT_SIDECAR_OK            =  0, /* Success / complete DATA frame received */
-  MOONBIT_SIDECAR_WOULD_BLOCK   =  1, /* recv timed out or no complete frame ready */
-  MOONBIT_SIDECAR_EOF           =  2, /* Client closed the connection cleanly */
-  MOONBIT_SIDECAR_ERR_IO        = -1, /* Socket I/O error or broken connection */
-  MOONBIT_SIDECAR_ERR_TOO_LARGE = -2, /* Frame length exceeds max_frame_size */
-  MOONBIT_SIDECAR_ERR_PROTOCOL  = -3, /* Peer sent an invalid or truncated frame */
-  MOONBIT_SIDECAR_ERR_OOM       = -4, /* Out of memory */
-  MOONBIT_SIDECAR_ERR_INVALID   = -5, /* Invalid argument */
-} moonbit_sidecar_status_t;
-
-/*
- * Host API table passed to `moonbit_sidecar_plugin_t::main`.
- *
- * Single-threaded contract: `recv` and `send` are NOT thread-safe and must be
- * invoked from a single thread (or synchronized externally by the plugin).
- * Each sidecar process hosts exactly one plugin in its own isolated address
- * space.
- */
-typedef struct moonbit_sidecar_api {
-  /* Equals MOONBIT_SIDECAR_ABI_VERSION (2). */
-  uint32_t abi_version;
-
-  /* Equals sizeof(moonbit_sidecar_api_t) as compiled into the host server. */
-  uint32_t struct_size;
-
-  /* Negotiated maximum payload size in bytes for a single DATA frame. */
-  uint32_t max_frame_size;
-
-  /* Reserved for alignment / future use (0). */
-  uint32_t _reserved;
-
-  /*
-   * Underlying OS socket handle (`int` fd on POSIX, `SOCKET` on Windows).
-   *
-   * Provided strictly for readiness polling (`poll` / `epoll` / `kqueue` /
-   * `WSAEventSelect`) so single-threaded event-loop plugins can wait on both
-   * sidecar messages and their own event sources simultaneously.
-   *
-   * IMPORTANT: Do NOT call raw `read` / `recv` / `write` / `send` / `close`
-   * directly on this handle; always exchange frames via `api->recv` and
-   * `api->send`. After the handle reports readable, call `api->recv(..., 0)`
-   * in a loop until `MOONBIT_SIDECAR_WOULD_BLOCK` to drain all ready frames.
-   */
-  intptr_t socket;
-
-  /*
-   * Receive the next complete DATA frame from the client.
-   *
-   * - `timeout_ms < 0`: block until a complete frame arrives, EOF, or error.
-   * - `timeout_ms == 0`: non-blocking; advances partial reads and returns
-   *   `MOONBIT_SIDECAR_WOULD_BLOCK` if no complete frame is ready yet.
-   * - `timeout_ms > 0`: wait up to `timeout_ms` milliseconds total for a
-   *   complete frame (preserving any partial read progress on timeout).
-   *
-   * On `MOONBIT_SIDECAR_OK`:
-   * - `*out_data` points to the message payload (always non-NULL; 16-byte
-   *   aligned when `*out_len > 0`).
-   * - `*out_len` receives the byte length (0 <= *out_len <= max_frame_size).
-   * - The buffer is owned by the host and remains valid until the next `recv`
-   *   call or until `main` returns. Plugins must NOT free it.
-   */
-  int (*recv)(
-      moonbit_sidecar_ctx_t *ctx,
-      const uint8_t **out_data,
-      size_t *out_len,
-      int32_t timeout_ms
-  );
-
-  /*
-   * Send one complete DATA frame to the client.
-   *
-   * - `len` must be <= `max_frame_size`; otherwise returns
-   *   `MOONBIT_SIDECAR_ERR_TOO_LARGE` without closing the connection.
-   * - `data` may be NULL when `len == 0`.
-   * - Writes the entire frame before returning; does not take ownership of
-   *   `data`.
-   */
-  int (*send)(
-      moonbit_sidecar_ctx_t *ctx,
-      const uint8_t *data,
-      size_t len
-  );
-} moonbit_sidecar_api_t;
-
-/*
- * Plugin main entrypoint invoked on the OS main thread right after `LOADED`
- * is sent to the client.
- *
- * The plugin owns its full lifecycle (initialization, message/event loop, and
- * cleanup before returning). The returned integer is used as the sidecar
- * process exit code.
- */
-typedef int32_t (*moonbit_sidecar_main_fn_t)(
-    const moonbit_sidecar_api_t *api,
-    moonbit_sidecar_ctx_t *ctx
-);
-
-/*
- * Plugin descriptor returned by the single required exported symbol
- * `moonbit_sidecar_plugin`.
- */
-typedef struct moonbit_sidecar_plugin {
-  /* Must equal MOONBIT_SIDECAR_ABI_VERSION (2). */
-  uint32_t abi_version;
-
-  /* Must equal sizeof(moonbit_sidecar_plugin_t). */
-  uint32_t struct_size;
-
-  /* Required non-NULL plugin main entrypoint. */
-  moonbit_sidecar_main_fn_t main;
-} moonbit_sidecar_plugin_t;
-
-/*
- * Single required exported entrypoint symbol: `moonbit_sidecar_plugin`.
- *
- * Shared libraries loaded via LOAD must export a function named
- * `moonbit_sidecar_plugin` returning a non-NULL pointer to a static
- * `moonbit_sidecar_plugin_t` descriptor.
- */
-typedef const moonbit_sidecar_plugin_t *(*moonbit_sidecar_plugin_entry_fn_t)(void);
 
 #ifdef __cplusplus
 }
 #endif
+
+/* ========================================================================= */
+/* Implementation                                                            */
+/* ========================================================================= */
+
+#if defined(MOONBIT_SIDECAR_IMPLEMENTATION)
+
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+static void ms_zero(void *dst, size_t n) {
+  uint8_t *p = (uint8_t *)dst;
+  for (size_t i = 0; i < n; i++) p[i] = 0;
+}
+
+static size_t ms_strlen(const char *s) {
+  size_t n = 0;
+  while (s[n]) n++;
+  return n;
+}
+
+static bool ms_ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+  uint8_t diff = 0;
+  for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+static bool ms_parse_port(const char *s, uint16_t *out) {
+  if (!s || !s[0]) return false;
+  uint32_t acc = 0;
+  for (size_t i = 0; s[i]; i++) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    acc = acc * 10u + (uint32_t)(s[i] - '0');
+    if (acc > 65535u) return false;
+  }
+  if (acc == 0) return false;
+  *out = (uint16_t)acc;
+  return true;
+}
+
+static int ms_hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static bool ms_parse_hex(const char *hex, uint8_t *out, size_t out_len) {
+  if (!hex || ms_strlen(hex) != out_len * 2u) return false;
+  for (size_t i = 0; i < out_len; i++) {
+    int hi = ms_hex_nibble(hex[i * 2u]);
+    int lo = ms_hex_nibble(hex[i * 2u + 1u]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
+}
+
+int moonbit_sidecar_read_all(moonbit_sidecar_socket_t sock, uint8_t *buf, size_t n) {
+  size_t got = 0;
+  while (got < n) {
+#if defined(_WIN32)
+    size_t rem = n - got;
+    int chunk = rem > 0x40000000u ? 0x40000000 : (int)rem;
+    int r = recv(sock, (char *)(buf + got), chunk, 0);
+    if (r > 0) {
+      got += (size_t)r;
+      continue;
+    }
+    if (r == 0) return (got == 0) ? 1 : -1;
+    return -1;
+#else
+    ssize_t r = read(sock, buf + got, n - got);
+    if (r > 0) {
+      got += (size_t)r;
+      continue;
+    }
+    if (r == 0) return (got == 0) ? 1 : -1;
+    if (errno == EINTR) continue;
+    return -1;
+#endif
+  }
+  return 0;
+}
+
+int moonbit_sidecar_write_all(moonbit_sidecar_socket_t sock, const uint8_t *buf, size_t n) {
+  size_t sent = 0;
+  while (sent < n) {
+#if defined(_WIN32)
+    size_t rem = n - sent;
+    int chunk = rem > 0x40000000u ? 0x40000000 : (int)rem;
+    int w = send(sock, (const char *)(buf + sent), chunk, 0);
+    if (w > 0) {
+      sent += (size_t)w;
+      continue;
+    }
+    return -1;
+#else
+    ssize_t w = write(sock, buf + sent, n - sent);
+    if (w > 0) {
+      sent += (size_t)w;
+      continue;
+    }
+    if (w < 0 && errno == EINTR) continue;
+    return -1;
+#endif
+  }
+  return 0;
+}
+
+void moonbit_sidecar_close(moonbit_sidecar_socket_t sock) {
+  if (sock == MOONBIT_SIDECAR_INVALID_SOCKET) return;
+#if defined(_WIN32)
+  shutdown(sock, SD_SEND);
+  closesocket(sock);
+#else
+  shutdown(sock, SHUT_WR);
+  close(sock);
+#endif
+}
+
+static const char *ms_take_env(const char *name, char *buf, size_t cap) {
+#if defined(_WIN32)
+  DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)cap);
+  SetEnvironmentVariableA(name, NULL);
+  return (n > 0 && n < (DWORD)cap) ? buf : NULL;
+#else
+  const char *val = getenv(name);
+  if (!val) return NULL;
+  size_t len = ms_strlen(val);
+  if (len == 0 || len >= cap) {
+    unsetenv(name);
+    return NULL;
+  }
+  for (size_t i = 0; i <= len; i++) buf[i] = val[i];
+  unsetenv(name);
+  return buf;
+#endif
+}
+
+int moonbit_sidecar_connect(moonbit_sidecar_socket_t *out_sock) {
+  if (!out_sock) return -1;
+  *out_sock = MOONBIT_SIDECAR_INVALID_SOCKET;
+
+  char port_buf[16];
+  char token_buf[160];
+  const char *port_str = ms_take_env("SIDECAR_PORT", port_buf, sizeof(port_buf));
+  const char *token_hex = ms_take_env("SIDECAR_TOKEN", token_buf, sizeof(token_buf));
+
+  uint16_t port = 0;
+  uint8_t tokens[MOONBIT_SIDECAR_TOKEN_LEN * 2u];
+  if (!ms_parse_port(port_str, &port)) return -1;
+  if (!ms_parse_hex(token_hex, tokens, sizeof(tokens))) return -1;
+
+  const uint8_t *client_token = tokens;
+  const uint8_t *server_token = tokens + MOONBIT_SIDECAR_TOKEN_LEN;
+
+#if defined(_WIN32)
+  moonbit_sidecar_socket_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+  moonbit_sidecar_socket_t s = socket(AF_INET, SOCK_STREAM, 0);
+#endif
+  if (s == MOONBIT_SIDECAR_INVALID_SOCKET) return -1;
+
+  struct sockaddr_in addr;
+  ms_zero(&addr, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(0x7F000001u); /* 127.0.0.1 */
+
+  if (connect(s, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0) {
+    moonbit_sidecar_close(s);
+    return -1;
+  }
+
+  int one = 1;
+  setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+
+  /* Mutual 32-byte token handshake: send client_token, verify server_token. */
+  if (moonbit_sidecar_write_all(s, client_token, MOONBIT_SIDECAR_TOKEN_LEN) != 0) {
+    moonbit_sidecar_close(s);
+    return -1;
+  }
+  uint8_t peer_token[MOONBIT_SIDECAR_TOKEN_LEN];
+  if (moonbit_sidecar_read_all(s, peer_token, MOONBIT_SIDECAR_TOKEN_LEN) != 0) {
+    moonbit_sidecar_close(s);
+    return -1;
+  }
+  if (!ms_ct_equal(peer_token, server_token, MOONBIT_SIDECAR_TOKEN_LEN)) {
+    moonbit_sidecar_close(s);
+    return -1;
+  }
+
+  *out_sock = s;
+  return 0;
+}
+
+#if !defined(MOONBIT_SIDECAR_NO_MAIN)
+
+static int ms_entry_impl(void) {
+#if defined(_WIN32)
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+#else
+  signal(SIGPIPE, SIG_IGN);
+#endif
+  moonbit_sidecar_socket_t sock = MOONBIT_SIDECAR_INVALID_SOCKET;
+  if (moonbit_sidecar_connect(&sock) != 0) {
+#if defined(_WIN32)
+    WSACleanup();
+#endif
+    return 1;
+  }
+  int32_t rc = moonbit_sidecar_main(sock);
+  moonbit_sidecar_close(sock);
+#if defined(_WIN32)
+  WSACleanup();
+#endif
+  return (int)rc;
+}
+
+#if defined(_WIN32) && defined(MOONBIT_SIDECAR_WIN_NOSTDLIB)
+void mainCRTStartup(void) {
+  ExitProcess((UINT)ms_entry_impl());
+}
+#else
+int main(void) {
+  return ms_entry_impl();
+}
+#endif
+
+#endif /* !MOONBIT_SIDECAR_NO_MAIN */
+#endif /* MOONBIT_SIDECAR_IMPLEMENTATION */
 
 #endif /* MOONBIT_SIDECAR_H */

@@ -1,0 +1,231 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/compress/gzip",
+  "moonbitlang/core/env",
+}
+----
+
+///|
+/// Gzip-compress cross-compiled sidecar executables and generate a MoonBit
+/// `@sidecar.Bundle` file using compact `b"\x..."` bytes literals and
+/// precomputed cache keys (zero runtime decompression/hashing on cache hit).
+///
+/// Example:
+///
+///   moon run --target native scripts/embed.mbtx -- \
+///     --name echo-sidecar \
+///     --dist-dir examples/echo_sidecar/zig-out/dist \
+///     --out echo_bundle_test.generated.mbt \
+///     --binding echo_bundle \
+///     --env-override ECHO_SIDECAR_BIN \
+///     --type-prefix @sidecar.
+
+///|
+struct Config {
+  mut name : String
+  mut dist_dir : String
+  mut out_path : String
+  mut binding : String
+  mut type_prefix : String
+  mut env_override : String?
+  mut is_public : Bool
+}
+
+///|
+struct Entry {
+  platform : String
+  filename : String
+  key : String
+  raw_len : Int32
+  gzip_bytes : Bytes
+}
+
+///|
+fn parse_args(args : ArrayView[String]) -> Config raise {
+  let cfg : Config = {
+    name: "sidecar",
+    dist_dir: "dist",
+    out_path: "embedded_sidecar.generated.mbt",
+    binding: "sidecar_bundle",
+    type_prefix: "@sidecar.",
+    env_override: None,
+    is_public: false,
+  }
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      "--name" => {
+        guard i + 1 < args.length() else { fail("missing value for --name") }
+        cfg.name = args[i + 1]
+        i += 2
+      }
+      "--dist-dir" => {
+        guard i + 1 < args.length() else { fail("missing value for --dist-dir") }
+        cfg.dist_dir = args[i + 1]
+        i += 2
+      }
+      "--out" => {
+        guard i + 1 < args.length() else { fail("missing value for --out") }
+        cfg.out_path = args[i + 1]
+        i += 2
+      }
+      "--binding" => {
+        guard i + 1 < args.length() else { fail("missing value for --binding") }
+        cfg.binding = args[i + 1]
+        i += 2
+      }
+      "--type-prefix" => {
+        guard i + 1 < args.length() else {
+          fail("missing value for --type-prefix")
+        }
+        cfg.type_prefix = args[i + 1]
+        i += 2
+      }
+      "--env-override" => {
+        guard i + 1 < args.length() else {
+          fail("missing value for --env-override")
+        }
+        cfg.env_override = Some(args[i + 1])
+        i += 2
+      }
+      "--public" => {
+        cfg.is_public = true
+        i += 1
+      }
+      other => fail("unknown argument: \{other}")
+    }
+  }
+  cfg
+}
+
+///|
+fn fnv1a_64_hex(data : Bytes) -> String {
+  let mut h = 0xcbf29ce484222325UL
+  for b in data {
+    h = (h ^ b.to_uint64()) * 0x100000001b3UL
+  }
+  let hex_chars = "0123456789abcdef"
+  let sb = StringBuilder(capacity=16)
+  for shift in [60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0] {
+    let nibble = ((h >> shift) & 0xFUL).to_int()
+    sb.write_char(hex_chars[nibble].to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+fn bytes_ident(binding : String, platform : String) -> String {
+  let clean = platform.replace_all(old="-", new="_")
+  "\{binding}_\{clean}_gz"
+}
+
+///|
+/// Emit a single compact MoonBit `b"..."` bytes literal (1 AST node, 1.0x
+/// compiled binary size, zero runtime decoding).
+fn write_bytes_str_literal(out : StringBuilder, data : Bytes) -> Unit {
+  let hex_chars = "0123456789abcdef"
+  out.write_string("b\"")
+  for b in data {
+    let v = b.to_int()
+    if v >= 0x20 && v <= 0x7E && v != 0x22 && v != 0x5C {
+      out.write_char(v.unsafe_to_char())
+    } else {
+      out.write_string("\\x")
+      out.write_char(hex_chars[(v >> 4) & 0xF].to_int().unsafe_to_char())
+      out.write_char(hex_chars[v & 0xF].to_int().unsafe_to_char())
+    }
+  }
+  out.write_char('"')
+}
+
+///|
+async fn main {
+  let cfg = parse_args(@env.args()[1:])
+  let plat_names = @fs.readdir(cfg.dist_dir, sort=true)
+  plat_names.sort()
+  let entries : Array[Entry] = []
+
+  for plat in plat_names {
+    let plat_dir = "\{cfg.dist_dir}/\{plat}"
+    if !(@fs.kind(plat_dir) is @fs.Directory) {
+      continue
+    }
+    let files = @fs.readdir(plat_dir, sort=true)
+    if files.is_empty() {
+      continue
+    }
+    guard files is [filename] else {
+      fail("expected 1 artifact in \{plat_dir}, found \{files.length()}")
+    }
+    let raw = @fs.read_binary("\{plat_dir}/\{filename}")
+    let key = fnv1a_64_hex(raw)
+    let gz = @gzip.compress(raw[:], strategy=@gzip.Strategy::optimal())
+    guard @gzip.decompress(gz[:]) == raw else {
+      fail("gzip round-trip verification failed for \{plat}/\{filename}")
+    }
+    entries.push({
+      platform: plat,
+      filename,
+      key,
+      raw_len: raw.length(),
+      gzip_bytes: gz,
+    })
+  }
+
+  guard !entries.is_empty() else {
+    fail("no platform artifacts found under \{cfg.dist_dir}")
+  }
+
+  let vis = if cfg.is_public { "pub " } else { "" }
+  let bundle_ty = "\{cfg.type_prefix}Bundle"
+  let artifact_ty = "\{cfg.type_prefix}Artifact"
+  let out = StringBuilder()
+
+  out.write_string("///|\n")
+  out.write_string(
+    "/// Generated by `scripts/embed.mbtx` from `\{cfg.dist_dir}`.\n",
+  )
+  out.write_string("/// Do not edit by hand.\n")
+  out.write_string("\{vis}let \{cfg.binding} : \{bundle_ty} = \{bundle_ty}(\n")
+  out.write_string("  name=\"\{cfg.name}\",\n")
+  if cfg.env_override is Some(env_name) {
+    out.write_string("  env_override=\"\{env_name}\",\n")
+  }
+  out.write_string("  artifacts={\n")
+
+  let mut total_raw = 0
+  let mut total_gz = 0
+  for e in entries {
+    total_raw += e.raw_len
+    total_gz += e.gzip_bytes.length()
+    let ident = bytes_ident(cfg.binding, e.platform)
+    out.write_string(
+      "    \"\{e.platform}\": \{artifact_ty}(filename=\"\{e.filename}\", key=\"\{e.key}\", bytes=\{ident}, gzip=true),\n",
+    )
+  }
+  out.write_string("  },\n")
+  out.write_string(")\n")
+
+  for e in entries {
+    let ident = bytes_ident(cfg.binding, e.platform)
+    out.write_string("\n///|\n")
+    out.write_string(
+      "// \{e.platform}/\{e.filename}: raw=\{e.raw_len}B, gzip=\{e.gzip_bytes.length()}B, key=\{e.key}\n",
+    )
+    out.write_string("let \{ident} : Bytes = ")
+    write_bytes_str_literal(out, e.gzip_bytes)
+    out.write_char('\n')
+  }
+
+  @fs.write_text(cfg.out_path, out.to_string())
+
+  println("Generated \{cfg.out_path} (\{entries.length()} platforms):")
+  for e in entries {
+    let pct = e.gzip_bytes.length() * 100 / e.raw_len
+    println(
+      "  \{e.platform} (\{e.filename}): raw=\{e.raw_len}B -> gzip=\{e.gzip_bytes.length()}B (\{pct}%) key=\{e.key}",
+    )
+  }
+  println("  TOTAL: raw=\{total_raw}B -> gzip=\{total_gz}B")
+}

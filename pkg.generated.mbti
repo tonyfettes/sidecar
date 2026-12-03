@@ -3,56 +3,67 @@ package "tonyfettes/sidecar"
 
 import {
   "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
   "moonbitlang/core/debug",
 }
 
 // Values
-pub async fn[T : Plugin] open(T, extra_env? : Map[String, String], startup_timeout_ms? : Int32) -> Sidecar
+pub async fn host_platform() -> Platform
 
-pub async fn open_path(String, extra_env? : Map[String, String], startup_timeout_ms? : Int32) -> Sidecar
+pub async fn materialize_bytes(name~ : String, filename~ : String, BytesView, gzip? : Bool) -> String
 
-pub async fn[T : Plugin] spawn(@async.TaskGroup, T, extra_env? : Map[String, String], startup_timeout_ms? : Int32, shutdown_timeout_ms? : Int32) -> Sidecar
+pub async fn materialize_cached(name~ : String, filename~ : String, key~ : String, BytesView, gzip? : Bool) -> String
 
-pub async fn spawn_path(@async.TaskGroup, String, extra_env? : Map[String, String], startup_timeout_ms? : Int32, shutdown_timeout_ms? : Int32) -> Sidecar
+pub async fn[T : Plugin] open(T, extra_env? : Map[String, String], stdin? : @process.ProcessInput, stdout? : @process.ProcessOutput, stderr? : @process.ProcessOutput, cwd? : StringView, startup_timeout_ms? : Int32) -> Sidecar
+
+pub async fn open_path(String, extra_env? : Map[String, String], stdin? : @process.ProcessInput, stdout? : @process.ProcessOutput, stderr? : @process.ProcessOutput, cwd? : StringView, startup_timeout_ms? : Int32) -> Sidecar
+
+pub async fn[T : Plugin] spawn(@async.TaskGroup, T, extra_env? : Map[String, String], stdin? : @process.ProcessInput, stdout? : @process.ProcessOutput, stderr? : @process.ProcessOutput, cwd? : StringView, startup_timeout_ms? : Int32, shutdown_timeout_ms? : Int32) -> Sidecar
+
+pub async fn spawn_path(@async.TaskGroup, String, extra_env? : Map[String, String], stdin? : @process.ProcessInput, stdout? : @process.ProcessOutput, stderr? : @process.ProcessOutput, cwd? : StringView, startup_timeout_ms? : Int32, shutdown_timeout_ms? : Int32) -> Sidecar
 
 // Errors
 #non_exhaustive
 #derive(Eq, @debug.Debug)
 pub(all) suberror SidecarError {
-  ConnectionClosed
   UnsupportedPlatform(platform~ : String)
-  AuthFailed
-  UnsupportedProtocolVersion(expected~ : Byte, actual~ : Byte)
-  UnsupportedAbiVersion(expected~ : UInt32, actual~ : UInt32)
-  FrameTooLarge(length~ : UInt32, max~ : UInt32)
-  UnknownOpcode(Byte)
-  MalformedFrame
-  LoadFailed(String)
-  OutputLimitExceeded
-  UnknownServerError(code~ : UInt16, message~ : String)
+  EntropyUnavailable
 }
 
 // Types and methods
-#derive(Eq, @debug.Debug)
-pub struct ServerInfo {
-  abi_version : UInt32
-  max_frame_size : UInt32
+pub struct Artifact {
+  filename : String
+  key : String
+  bytes : Bytes
+  gzip : Bool
+}
+pub fn Artifact::Artifact(filename~ : String, key~ : String, bytes~ : Bytes, gzip? : Bool) -> Self
+
+pub struct Bundle {
+  name : String
+  artifacts : Map[String, Artifact]
+  env_override : String?
+}
+pub fn Bundle::Bundle(name~ : String, artifacts~ : Map[String, Artifact], env_override? : String) -> Self
+pub impl Plugin for Bundle
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct Platform {
   os : String
   arch : String
-  lib_ext : String
 }
+pub fn Platform::key(Self) -> String
 
 type Sidecar
 pub fn Sidecar::close(Self) -> Unit
-pub fn Sidecar::info(Self) -> ServerInfo
 pub fn Sidecar::pid(Self) -> Int32
-pub async fn Sidecar::recv(Self) -> Bytes?
-pub async fn Sidecar::send(Self, BytesView) -> Unit
+pub fn Sidecar::tcp(Self) -> @socket.Tcp
 pub async fn Sidecar::wait(Self) -> Int32
 
 // Type aliases
 
 // Traits
 pub(open) trait Plugin {
-  fn emit(Self, ServerInfo) -> Bytes raise
+  async fn resolve(Self, Platform) -> String
 }
